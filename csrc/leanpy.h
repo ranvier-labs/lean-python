@@ -52,17 +52,84 @@ typedef struct {
     PyObject *qualname;
 } LeanPyFunc;
 
+/* --------------------------------------------------------------------------
+ * DLPack C ABI (binary-compatible with DLPack v0.8 / v1.0, zero external deps)
+ * -------------------------------------------------------------------------- */
+#ifndef DLPACK_VERSION
+typedef enum {
+    kDLCPU = 1,
+    kDLCUDA = 2,
+    kDLCUDAHost = 3,
+    kDLOpenCL = 4,
+    kDLVulkan = 7,
+    kDLMetal = 8,
+    kDLVPI = 9,
+    kDLROCM = 10,
+    kDLROCMHost = 11,
+    kDLExtDev = 12,
+    kDLCUDAManaged = 13,
+    kDLOneAPI = 14,
+    kDLWebGPU = 15,
+    kDLHexagon = 16
+} DLDeviceType;
+
+typedef struct {
+    int32_t device_type;
+    int32_t device_id;
+} DLDevice;
+
+typedef enum {
+    kDLInt = 0U,
+    kDLUInt = 1U,
+    kDLFloat = 2U,
+    kDLOpaqueHandle = 3U,
+    kDLBfloat = 4U,
+    kDLComplex = 5U,
+    kDLBool = 6U
+} DLDataTypeCode;
+
+typedef struct {
+    uint8_t code;
+    uint8_t bits;
+    uint16_t lanes;
+} DLDataType;
+
+typedef struct {
+    void *data;
+    DLDevice device;
+    int32_t ndim;
+    DLDataType dtype;
+    int64_t *shape;
+    int64_t *strides;
+    uint64_t byte_offset;
+} DLTensor;
+
+typedef struct DLManagedTensor {
+    DLTensor dl_tensor;
+    void *manager_ctx;
+    void (*deleter)(struct DLManagedTensor *self);
+} DLManagedTensor;
+#endif /* DLPACK_VERSION */
+
 /**
- * Zero-copy PEP 3118 buffer exporter for Lean ByteArray (kind=0) and
- * FloatArray (kind=1). Read-only view directly over lean_sarray_cptr().
+ * Zero-copy PEP 3118 buffer + DLPack (__dlpack__ / __dlpack_device__) exporter.
+ * Supports Lean ByteArray, FloatArray, N-D shaped views, and arbitrary external
+ * CPU/GPU device pointers kept alive by an MT-marked Lean owner object.
  */
 typedef struct {
     PyObject_HEAD
-    lean_object *sarray;
-    uint8_t kind; /* 0 = ByteArray ('B'), 1 = FloatArray ('d') */
+    lean_object *owner;
+    void *data;
+    uint64_t byte_offset;
+    DLDevice device;
+    DLDataType dtype;
+    int32_t ndim;
+    int64_t *shape;
+    int64_t *strides;       /* Element strides (NULL => compact C-contiguous) */
+    Py_ssize_t *py_shape;   /* For PEP 3118 Py_buffer */
+    Py_ssize_t *py_strides; /* Byte strides for PEP 3118 Py_buffer */
+    Py_ssize_t byte_len;
     Py_ssize_t exports;
-    Py_ssize_t shape[1];
-    Py_ssize_t strides[1];
 } LeanPyBuffer;
 
 /* --------------------------------------------------------------------------

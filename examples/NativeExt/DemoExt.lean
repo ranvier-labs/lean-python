@@ -104,11 +104,26 @@ py_module leanpy_demo (m) do
   -- Function taking Array Vec2 and returning Vec2 (uses PyClass Vec2 automatically!)
   m.defFn "centroid" centroid "Compute the centroid of a list of Vec2."
 
-  -- Zero-copy PEP 3118 buffers
+  -- Zero-copy PEP 3118 & DLPack buffers/tensors
   m.defFn "make_float_buffer" makeFloatRange "Return a zero-copy float64 leanpy.Buffer."
   m.defFn "sum_floats" sumFloats "Sum any float64 buffer (zero-copy memcpy) or list of floats."
   m.defFn "make_byte_buffer" (fun (n : Nat) => Py.byteArrayBuffer (makeByteSeq n))
     "Return a zero-copy uint8 leanpy.Buffer."
+  m.defFn "make_matrix" (fun (rows cols : Nat) => show IO PyObject from do
+    let fa := makeFloatRange (rows * cols)
+    Py.floatArrayTensor fa #[rows.toInt64, cols.toInt64]
+  ) "Return a 2D zero-copy float64 DLPack + PEP 3118 tensor."
+  m.defFn "dlpack_roundtrip" (fun (t : DLTensor) => t.toPy)
+    "Import a DLPack tensor zero-copy into Lean and re-export it zero-copy."
+  m.defFn "dlpack_sum_f64" (fun (t : DLTensor) => show IO Float from do
+    let fa ← t.toFloatArray
+    return sumFloats fa
+  ) "Sum any CPU float64 DLPack tensor (contiguous or strided)."
+  m.defFn "dlpack_data_ptr" (fun (t : DLTensor) => t.dataPtr)
+    "Return the effective data pointer of a DLPack tensor."
+  m.defFn "dlpack_device" (fun (t : DLTensor) => show IO (UInt32 × UInt32) from do
+    return ((← t.deviceType).toCode, ← t.deviceId)
+  ) "Return (device_type, device_id) of a DLPack tensor."
 
   -- Exception bridging
   m.defFn "fail_lean" (throw (IO.userError "boom from Lean") : IO Unit)

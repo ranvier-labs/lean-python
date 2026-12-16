@@ -114,29 +114,44 @@ py_module my_ext (m) do
 
 Python code can also subclass exported Lean classes normally (`class TaggedVec2(my_ext.Vec2): ...`).
 
-## Zero-Copy Buffers
+## Zero-Copy Buffers & DLPack Tensors
 
-### Lean → Python
+### Lean → Python (PEP 3118 + `__dlpack__` / `__dlpack_device__`)
+
+Every `leanpy.Buffer` implements **both** PEP 3118 (`memoryview`, `bytes`, `numpy.asarray`) and DLPack (`numpy.from_dlpack`, `torch.from_dlpack`, `jax.dlpack.from_dlpack`, `mlx.core.from_dlpack`):
 
 ```lean
-let fa : FloatArray := ⟨#[1.0, 2.0, 3.0]⟩
-let pyBuf ← Py.floatArrayBuffer fa -- or `Py.to fa`
+-- 1D ByteArray & FloatArray
+let fa : FloatArray := ⟨#[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]⟩
+let pyBuf ← Py.floatArrayBuffer fa      -- or `Py.to fa`
 
-let ba : ByteArray := ⟨#[10, 20, 30]⟩
-let pyBytesBuf ← Py.byteArrayBuffer ba
+-- N-dimensional FloatArray or typed ByteArray tensor
+let mat ← Py.floatArrayTensor fa #[2, 3]
+let i32 ← Py.byteArrayTensor ba #[4, 4] DLDataType.int32
+
+-- Arbitrary external / GPU / Metal / CUDA pointer kept alive by any Lean `owner`
+let gpu ← Py.dlpackExportRaw owner rawPtr #[64, 64] DLDataType.float32
+  (device := .metal) (deviceId := 0) (byteOffset := 0) (strides := some #[64, 1])
 ```
 
-In Python, `memoryview(pyBuf)`, `bytes(pyBytesBuf)`, and `np.asarray(pyBuf)` view Lean's backing memory directly with zero copies (read-only).
-
-### Python → Lean
+### Python → Lean (`PyBuffer` & `DLTensor`)
 
 ```lean
+-- PEP 3118 buffer protocol
 let buf ← Py.getBuffer pyObj
-let len ← buf.byteLen
-let fmt ← buf.format
 let x0  ← buf.getFloat64 0      -- O(1) zero-copy indexed read
 let fa  ← buf.toFloatArray      -- single C memcpy into FloatArray
-buf.release                     -- optional deterministic release (also automatic on GC)
+buf.release                     -- optional early release (also automatic on GC)
+
+-- DLPack N-D tensor (from PyTorch, JAX, NumPy, MLX, CuPy, or leanpy.Buffer)
+let t ← Py.fromDLPack pyTensor  -- or `pyTensor.as DLTensor`
+let shape ← t.shape             -- Array Int64
+let strides ← t.strides         -- element strides
+let dev ← t.deviceType          -- .cpu, .cuda, .metal, ...
+let ptr ← t.dataPtr             -- effective (data + byte_offset) address
+let val ← t.getFloat64 #[1, 2]  -- zero-copy strided CPU read
+let pyAgain ← t.toPy            -- zero-copy re-export back to Python!
+t.release                       -- optional early deleter invocation
 ```
 
 ## Building Native Python Extensions

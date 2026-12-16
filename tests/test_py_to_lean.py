@@ -1,5 +1,6 @@
 """Comprehensive Python-hosted test suite for native LeanPy extension `leanpy_demo`."""
 import array
+import ctypes
 import gc
 import math
 import sys
@@ -7,6 +8,55 @@ import time
 import unittest
 
 import leanpy_demo as m
+
+
+# Minimal ctypes definitions matching the official DLPack C ABI
+class _DLDevice(ctypes.Structure):
+    _fields_ = [("device_type", ctypes.c_int32), ("device_id", ctypes.c_int32)]
+
+
+class _DLDataType(ctypes.Structure):
+    _fields_ = [
+        ("code", ctypes.c_uint8),
+        ("bits", ctypes.c_uint8),
+        ("lanes", ctypes.c_uint16),
+    ]
+
+
+class _DLTensor(ctypes.Structure):
+    _fields_ = [
+        ("data", ctypes.c_void_p),
+        ("device", _DLDevice),
+        ("ndim", ctypes.c_int32),
+        ("dtype", _DLDataType),
+        ("shape", ctypes.POINTER(ctypes.c_int64)),
+        ("strides", ctypes.POINTER(ctypes.c_int64)),
+        ("byte_offset", ctypes.c_uint64),
+    ]
+
+
+class _DLManagedTensor(ctypes.Structure):
+    pass
+
+
+_DELETER_FUNC = ctypes.CFUNCTYPE(None, ctypes.POINTER(_DLManagedTensor))
+_DLManagedTensor._fields_ = [
+    ("dl_tensor", _DLTensor),
+    ("manager_ctx", ctypes.c_void_p),
+    ("deleter", _DELETER_FUNC),
+]
+
+_PyCapsule_GetPointer = ctypes.pythonapi.PyCapsule_GetPointer
+_PyCapsule_GetPointer.argtypes = [ctypes.py_object, ctypes.c_char_p]
+_PyCapsule_GetPointer.restype = ctypes.c_void_p
+
+_PyCapsule_SetName = ctypes.pythonapi.PyCapsule_SetName
+_PyCapsule_SetName.argtypes = [ctypes.py_object, ctypes.c_char_p]
+_PyCapsule_SetName.restype = ctypes.c_int
+
+_PyCapsule_New = ctypes.pythonapi.PyCapsule_New
+_PyCapsule_New.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p]
+_PyCapsule_New.restype = ctypes.py_object
 
 
 class TestLeanPyNativeExtension(unittest.TestCase):
@@ -193,6 +243,107 @@ class TestLeanPyNativeExtension(unittest.TestCase):
 
         self.assertIn("KeyError", m.catch_py_error(boom))
         self.assertEqual(m.catch_py_error(lambda: 123), "ok:123")
+
+    def test_dlpack_export_and_abi(self):
+        mat = m.make_matrix(3, 4)
+        self.assertEqual(mat.__dlpack_device__(), (1, 0))
+        mv = memoryview(mat)
+        self.assertEqual(mv.shape, (3, 4))
+        self.assertEqual(mv[2, 3], 11.0)
+        mv.release()
+
+        # Verify unconsumed capsule teardown (never leaks Lean FloatArray)
+        for _ in range(500):
+            cap = mat.__dlpack__()
+            del cap
+        gc.collect()
+
+        # Inspect raw DLManagedTensor C struct via ctypes and consume cleanly
+        cap = mat.__dlpack__()
+        ptr = _PyCapsule_GetPointer(cap, b"dltensor")
+        self.assertTrue(ptr)
+        mt = _DLManagedTensor.from_address(ptr)
+        self.assertEqual(mt.dl_tensor.device.device_type, 1)
+        self.assertEqual(mt.dl_tensor.device.device_id, 0)
+        self.assertEqual(mt.dl_tensor.ndim, 2)
+        self.assertEqual(mt.dl_tensor.dtype.code, 2)  # kDLFloat
+        self.assertEqual(mt.dl_tensor.dtype.bits, 64)
+        self.assertEqual(mt.dl_tensor.dtype.lanes, 1)
+        self.assertEqual([mt.dl_tensor.shape[0], mt.dl_tensor.shape[1]], [3, 4])
+        self.assertEqual(mt.dl_tensor.byte_offset, 0)
+
+        # Read raw backing data directly from DLPack pointer (true zero-copy!)
+        raw_vals = (ctypes.c_double * 12).from_address(mt.dl_tensor.data)
+        self.assertEqual(list(raw_vals), [float(i) for i in range(12)])
+
+        # Consume per DLPack spec: rename to "used_dltensor" and invoke deleter
+        self.assertEqual(_PyCapsule_SetName(cap, b"used_dltensor"), 0)
+        mt.deleter(ctypes.pointer(mt))
+        del cap
+
+    def test_dlpack_import_strided_zero_copy_and_deleter(self):
+        # Backing array: [999.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+        # With byte_offset=8 (skip 999.0), shape=(2, 2), strides=(3, 1):
+        # Row 0: [1.0, 2.0], Row 1: [4.0, 5.0] -> sum = 12.0!
+        backing = (ctypes.c_double * 7)(999.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0)
+        shape = (ctypes.c_int64 * 2)(2, 2)
+        strides = (ctypes.c_int64 * 2)(3, 1)
+        deleter_calls = []
+
+        def make_producer(device_type=1, device_id=0):
+            mt = _DLManagedTensor()
+            mt.dl_tensor.data = ctypes.addressof(backing)
+            mt.dl_tensor.device = _DLDevice(device_type, device_id)
+            mt.dl_tensor.ndim = 2
+            mt.dl_tensor.dtype = _DLDataType(2, 64, 1)
+            mt.dl_tensor.shape = shape
+            mt.dl_tensor.strides = strides
+            mt.dl_tensor.byte_offset = 8
+
+            # Keep references alive until deleter runs
+            keep_alive = [mt, backing, shape, strides]
+
+            @_DELETER_FUNC
+            def _del(_ptr):
+                deleter_calls.append(1)
+                keep_alive.clear()
+
+            mt.deleter = _del
+            keep_alive.append(_del)
+
+            class Producer:
+                def __dlpack__(self, stream=None):
+                    return _PyCapsule_New(ctypes.addressof(mt), b"dltensor", None)
+
+                def __dlpack_device__(self):
+                    return (device_type, device_id)
+
+            return Producer()
+
+        # 1. Strided CPU import -> sum == 12.0 and deleter called exactly once
+        self.assertAlmostEqual(m.dlpack_sum_f64(make_producer()), 12.0)
+        gc.collect()
+        self.assertEqual(len(deleter_calls), 1)
+
+        # 2. Zero-copy roundtrip: Python -> Lean DLTensor -> Python -> Lean data_ptr!
+        expected_ptr = ctypes.addressof(backing) + 8
+        reexported = m.dlpack_roundtrip(make_producer())
+        # Producer deleter MUST NOT have fired while reexported holds the tensor alive!
+        self.assertEqual(len(deleter_calls), 1)
+        self.assertEqual(m.dlpack_data_ptr(reexported), expected_ptr)
+        self.assertAlmostEqual(m.dlpack_sum_f64(reexported), 12.0)
+        del reexported
+        gc.collect()
+        # Now deleter must have fired exactly once more!
+        self.assertEqual(len(deleter_calls), 2)
+
+        # 3. Non-CPU (Metal, device_id=1) metadata & pointer preservation
+        self.assertEqual(m.dlpack_device(make_producer(device_type=8, device_id=1)), (8, 1))
+        self.assertEqual(m.dlpack_data_ptr(make_producer(device_type=8, device_id=1)), expected_ptr)
+        with self.assertRaises(ValueError):
+            m.dlpack_sum_f64(make_producer(device_type=8, device_id=1))
+        gc.collect()
+        self.assertEqual(len(deleter_calls), 5)
 
     def test_vectorcall_throughput(self):
         # Smoke benchmark: 100,000 Python -> Lean calls via PEP 590 vectorcall

@@ -22,6 +22,7 @@ static PyThreadState *g_saved_main_tstate = NULL;
 
 static lean_external_class *g_pyobj_class = NULL;
 static lean_external_class *g_pybuf_class = NULL;
+static lean_external_class *g_dlpack_class = NULL;
 
 static PyObject *g_lean_error_type = NULL;
 static PyObject *g_lean_obj_type = NULL;
@@ -92,6 +93,31 @@ static void leanpy_pybuf_finalize(void *data) {
         PyBuffer_Release(&box->view);
         leanpy_gil_release(g);
         box->active = 0;
+    }
+    free(box);
+}
+
+typedef struct {
+    DLManagedTensor *managed;
+    int active;
+} LeanDLTensorBox;
+
+static void leanpy_dlpack_box_finalize(void *data) {
+    LeanDLTensorBox *box = (LeanDLTensorBox *)data;
+    if (box == NULL) return;
+    if (box->active && box->managed != NULL) {
+        DLManagedTensor *mt = box->managed;
+        box->managed = NULL;
+        box->active = 0;
+        if (mt->deleter != NULL) {
+            if (!atomic_load(&g_py_finalizing) && Py_IsInitialized()) {
+                LeanPyGIL g = leanpy_gil_acquire();
+                mt->deleter(mt);
+                leanpy_gil_release(g);
+            } else {
+                mt->deleter(mt);
+            }
+        }
     }
     free(box);
 }
@@ -435,13 +461,175 @@ static PyType_Spec leanpy_func_spec = {
 };
 
 /* ==========================================================================
- * CPython Type 3: LeanPyBuffer (Zero-copy PEP 3118 Buffer for ByteArray/FloatArray)
+ * CPython Type 3: LeanPyBuffer (Zero-copy PEP 3118 Buffer + DLPack Exporter)
  * ========================================================================== */
+
+static size_t leanpy_dtype_itemsize(DLDataType dt) {
+    return ((size_t)dt.bits * (size_t)(dt.lanes ? dt.lanes : 1) + 7) / 8;
+}
+
+static const char *leanpy_dtype_pep3118_format(DLDataType dt) {
+    if (dt.lanes != 1) return "B";
+    switch (dt.code) {
+        case kDLUInt:
+            switch (dt.bits) {
+                case 8:  return "B";
+                case 16: return "H";
+                case 32: return "I";
+                case 64: return "Q";
+                default: return "B";
+            }
+        case kDLInt:
+            switch (dt.bits) {
+                case 8:  return "b";
+                case 16: return "h";
+                case 32: return "i";
+                case 64: return "q";
+                default: return "B";
+            }
+        case kDLFloat:
+            switch (dt.bits) {
+                case 16: return "e";
+                case 32: return "f";
+                case 64: return "d";
+                default: return "B";
+            }
+        case kDLBool:
+            return "?";
+        default:
+            return "B";
+    }
+}
+
+/* DLPack managed tensor context keeping an MT-marked Lean owner alive. */
+typedef struct {
+    DLManagedTensor managed;
+    lean_object *owner;
+    int64_t *shape;
+    int64_t *strides;
+} LeanDLPackExportCtx;
+
+static void leanpy_dlpack_export_deleter(DLManagedTensor *self) {
+    if (self == NULL) return;
+    LeanDLPackExportCtx *ctx = (LeanDLPackExportCtx *)self->manager_ctx;
+    if (ctx == NULL) return;
+    lean_object *owner = ctx->owner;
+    ctx->owner = NULL;
+    free(ctx->shape);
+    free(ctx->strides);
+    free(ctx);
+    if (owner != NULL) {
+        lean_dec(owner);
+    }
+}
+
+static void leanpy_dlpack_capsule_destructor(PyObject *cap) {
+    /* Per DLPack spec: only call deleter if capsule was NOT consumed
+       (consumers rename it from "dltensor" to "used_dltensor"). */
+    if (PyCapsule_IsValid(cap, "dltensor")) {
+        DLManagedTensor *mt = (DLManagedTensor *)PyCapsule_GetPointer(cap, "dltensor");
+        if (mt != NULL && mt->deleter != NULL) {
+            mt->deleter(mt);
+        }
+    }
+}
+
+static PyObject *leanpy_buffer_dlpack(PyObject *self_obj, PyObject *args, PyObject *kwargs) {
+    static char *kwlist[] = {"stream", "max_version", "dl_device", "copy", NULL};
+    PyObject *stream = Py_None;
+    PyObject *max_version = Py_None;
+    PyObject *dl_device = Py_None;
+    PyObject *copy = Py_None;
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "|OOOO:__dlpack__", kwlist,
+                                     &stream, &max_version, &dl_device, &copy)) {
+        return NULL;
+    }
+    (void)stream;
+    (void)max_version;
+
+    LeanPyBuffer *self = (LeanPyBuffer *)self_obj;
+    if (self->owner == NULL && self->data == NULL && self->byte_len > 0) {
+        PyErr_SetString(PyExc_BufferError, "LeanPyBuffer is detached");
+        return NULL;
+    }
+    if (copy == Py_True) {
+        PyErr_SetString(PyExc_BufferError, "copy=True is not supported for zero-copy LeanPyBuffer");
+        return NULL;
+    }
+    if (dl_device != Py_None) {
+        int req_type = 0, req_id = 0;
+        if (!PyArg_ParseTuple(dl_device, "ii", &req_type, &req_id)) {
+            return NULL;
+        }
+        if (req_type != self->device.device_type || req_id != self->device.device_id) {
+            PyErr_SetString(PyExc_BufferError, "Cannot move LeanPyBuffer to a different DLPack device");
+            return NULL;
+        }
+    }
+
+    LeanDLPackExportCtx *ctx = (LeanDLPackExportCtx *)calloc(1, sizeof(LeanDLPackExportCtx));
+    if (ctx == NULL) {
+        return PyErr_NoMemory();
+    }
+    if (self->ndim > 0) {
+        ctx->shape = (int64_t *)malloc((size_t)self->ndim * sizeof(int64_t));
+        if (ctx->shape == NULL) {
+            free(ctx);
+            return PyErr_NoMemory();
+        }
+        memcpy(ctx->shape, self->shape, (size_t)self->ndim * sizeof(int64_t));
+        if (self->strides != NULL) {
+            ctx->strides = (int64_t *)malloc((size_t)self->ndim * sizeof(int64_t));
+            if (ctx->strides == NULL) {
+                free(ctx->shape);
+                free(ctx);
+                return PyErr_NoMemory();
+            }
+            memcpy(ctx->strides, self->strides, (size_t)self->ndim * sizeof(int64_t));
+        }
+    }
+
+    if (self->owner != NULL) {
+        lean_inc(self->owner);
+        leanpy_ensure_mt(self->owner);
+    }
+    ctx->owner = self->owner;
+    ctx->managed.dl_tensor.data = self->data;
+    ctx->managed.dl_tensor.device = self->device;
+    ctx->managed.dl_tensor.ndim = self->ndim;
+    ctx->managed.dl_tensor.dtype = self->dtype;
+    ctx->managed.dl_tensor.shape = ctx->shape;
+    ctx->managed.dl_tensor.strides = ctx->strides;
+    ctx->managed.dl_tensor.byte_offset = self->byte_offset;
+    ctx->managed.manager_ctx = ctx;
+    ctx->managed.deleter = leanpy_dlpack_export_deleter;
+
+    PyObject *cap = PyCapsule_New(&ctx->managed, "dltensor", leanpy_dlpack_capsule_destructor);
+    if (cap == NULL) {
+        leanpy_dlpack_export_deleter(&ctx->managed);
+        return NULL;
+    }
+    return cap;
+}
+
+static PyObject *leanpy_buffer_dlpack_device(PyObject *self_obj, PyObject *Py_UNUSED(ignored)) {
+    LeanPyBuffer *self = (LeanPyBuffer *)self_obj;
+    return Py_BuildValue("(ii)", (int)self->device.device_type, (int)self->device.device_id);
+}
+
+static PyMethodDef leanpy_buffer_methods[] = {
+    {"__dlpack__", (PyCFunction)(void (*)(void))leanpy_buffer_dlpack, METH_VARARGS | METH_KEYWORDS,
+     "Export this buffer as a zero-copy DLPack PyCapsule ('dltensor')."},
+    {"__dlpack_device__", leanpy_buffer_dlpack_device, METH_NOARGS,
+     "Return (device_type, device_id) per the DLPack protocol."},
+    {NULL, NULL, 0, NULL}
+};
 
 static int leanpy_buffer_getbuffer(PyObject *self_obj, Py_buffer *view, int flags) {
     LeanPyBuffer *self = (LeanPyBuffer *)self_obj;
-    if (self->sarray == NULL) {
-        PyErr_SetString(PyExc_BufferError, "LeanPyBuffer is detached");
+    if (self->device.device_type != kDLCPU) {
+        PyErr_SetString(PyExc_BufferError,
+                        "Non-CPU tensor cannot be exposed via CPU buffer protocol; use __dlpack__");
         return -1;
     }
     if ((flags & PyBUF_WRITABLE) == PyBUF_WRITABLE) {
@@ -449,33 +637,22 @@ static int leanpy_buffer_getbuffer(PyObject *self_obj, Py_buffer *view, int flag
         return -1;
     }
 
-    size_t count = lean_sarray_size(self->sarray);
-    size_t elem_size = (self->kind == 1) ? sizeof(double) : 1;
-    Py_ssize_t byte_len = (Py_ssize_t)(count * elem_size);
-    void *ptr = (void *)lean_sarray_cptr(self->sarray);
+    size_t itemsize = leanpy_dtype_itemsize(self->dtype);
+    void *ptr = (void *)(((uint8_t *)self->data) + self->byte_offset);
 
-    if (PyBuffer_FillInfo(view, self_obj, ptr, byte_len, 1 /* readonly */, flags) < 0) {
+    if (PyBuffer_FillInfo(view, self_obj, ptr, self->byte_len, 1 /* readonly */, flags) < 0) {
         return -1;
     }
 
-    if (self->kind == 1) {
-        view->itemsize = (Py_ssize_t)sizeof(double);
-        if ((flags & PyBUF_FORMAT) == PyBUF_FORMAT) {
-            view->format = "d";
-        }
-        if ((flags & PyBUF_ND) == PyBUF_ND) {
-            self->shape[0] = (Py_ssize_t)count;
-            self->strides[0] = (Py_ssize_t)sizeof(double);
-            view->ndim = 1;
-            view->shape = self->shape;
-            if ((flags & PyBUF_STRIDES) == PyBUF_STRIDES) {
-                view->strides = self->strides;
-            }
-        }
-    } else {
-        view->itemsize = 1;
-        if ((flags & PyBUF_FORMAT) == PyBUF_FORMAT) {
-            view->format = "B";
+    view->itemsize = (Py_ssize_t)itemsize;
+    if ((flags & PyBUF_FORMAT) == PyBUF_FORMAT) {
+        view->format = (char *)leanpy_dtype_pep3118_format(self->dtype);
+    }
+    if ((flags & PyBUF_ND) == PyBUF_ND) {
+        view->ndim = self->ndim;
+        view->shape = self->py_shape;
+        if ((flags & PyBUF_STRIDES) == PyBUF_STRIDES) {
+            view->strides = self->py_strides;
         }
     }
 
@@ -491,10 +668,15 @@ static void leanpy_buffer_releasebuffer(PyObject *self_obj, Py_buffer *view) {
 
 static void leanpy_buffer_tp_dealloc(PyObject *self_obj) {
     LeanPyBuffer *self = (LeanPyBuffer *)self_obj;
-    lean_object *s = self->sarray;
-    self->sarray = NULL;
-    if (s != NULL) {
-        lean_dec(s);
+    lean_object *o = self->owner;
+    self->owner = NULL;
+    self->data = NULL;
+    free(self->shape);      self->shape = NULL;
+    free(self->strides);    self->strides = NULL;
+    free(self->py_shape);   self->py_shape = NULL;
+    free(self->py_strides); self->py_strides = NULL;
+    if (o != NULL) {
+        lean_dec(o);
     }
     PyTypeObject *tp = Py_TYPE(self_obj);
     tp->tp_free(self_obj);
@@ -505,21 +687,26 @@ static void leanpy_buffer_tp_dealloc(PyObject *self_obj) {
 
 static Py_ssize_t leanpy_buffer_len(PyObject *self_obj) {
     LeanPyBuffer *self = (LeanPyBuffer *)self_obj;
-    if (self->sarray == NULL) return 0;
-    return (Py_ssize_t)lean_sarray_size(self->sarray);
+    if (self->ndim <= 0 || self->shape == NULL) return 0;
+    return (Py_ssize_t)self->shape[0];
 }
 
 static PyObject *leanpy_buffer_tp_repr(PyObject *self_obj) {
     LeanPyBuffer *self = (LeanPyBuffer *)self_obj;
-    size_t n = self->sarray ? lean_sarray_size(self->sarray) : 0;
-    const char *kind = (self->kind == 1) ? "FloatArray" : "ByteArray";
-    return PyUnicode_FromFormat("<leanpy.Buffer kind=%s len=%zu>", kind, n);
+    return PyUnicode_FromFormat(
+        "<leanpy.Buffer ndim=%d dtype=(%u,%u,%u) device=(%d,%d) bytes=%zd>",
+        self->ndim,
+        (unsigned)self->dtype.code, (unsigned)self->dtype.bits, (unsigned)self->dtype.lanes,
+        (int)self->device.device_type, (int)self->device.device_id,
+        self->byte_len
+    );
 }
 
 static PyType_Slot leanpy_buffer_slots[] = {
-    {Py_tp_doc, (void *)"Zero-copy read-only PEP 3118 buffer view over a Lean ByteArray or FloatArray."},
+    {Py_tp_doc, (void *)"Zero-copy read-only PEP 3118 buffer and DLPack tensor view over Lean memory."},
     {Py_tp_dealloc, (void *)leanpy_buffer_tp_dealloc},
     {Py_tp_repr, (void *)leanpy_buffer_tp_repr},
+    {Py_tp_methods, (void *)leanpy_buffer_methods},
     {Py_sq_length, (void *)leanpy_buffer_len},
     {Py_bf_getbuffer, (void *)leanpy_buffer_getbuffer},
     {Py_bf_releasebuffer, (void *)leanpy_buffer_releasebuffer},
@@ -544,6 +731,9 @@ int leanpy_ensure_initialized(void) {
     }
     if (g_pybuf_class == NULL) {
         g_pybuf_class = lean_register_external_class(leanpy_pybuf_finalize, leanpy_noop_foreach);
+    }
+    if (g_dlpack_class == NULL) {
+        g_dlpack_class = lean_register_external_class(leanpy_dlpack_box_finalize, leanpy_noop_foreach);
     }
 
     int started_here = 0;
@@ -1636,34 +1826,243 @@ LEAN_EXPORT lean_obj_res leanpy_obj_unbox(b_lean_obj_arg py_type, b_lean_obj_arg
 }
 
 /* ==========================================================================
- * Zero-Copy PEP 3118 Buffer Protocol (ByteArray & FloatArray <-> Py_buffer)
+ * Zero-Copy PEP 3118 Buffer Protocol & DLPack (ByteArray, FloatArray, N-D Tensors)
  * ========================================================================== */
 
-static lean_obj_res leanpy_sarray_buffer_new(lean_obj_arg sarray, uint8_t kind) {
+static lean_obj_res leanpy_buffer_alloc_core(
+    lean_obj_arg owner,
+    void *data,
+    uint64_t byte_offset,
+    DLDevice device,
+    DLDataType dtype,
+    int32_t ndim,
+    const int64_t *shape_in,
+    const int64_t *strides_in,
+    Py_ssize_t byte_len
+) {
     LeanPyGIL g = leanpy_gil_acquire();
     PyTypeObject *tp = (PyTypeObject *)g_lean_buffer_type;
     LeanPyBuffer *buf = (LeanPyBuffer *)tp->tp_alloc(tp, 0);
     if (buf == NULL) {
-        lean_dec(sarray);
+        if (owner != NULL) lean_dec(owner);
         lean_obj_res r = leanpy_pyerr_to_io_error();
         leanpy_gil_release(g);
         return r;
     }
-    leanpy_ensure_mt(sarray);
-    buf->sarray = sarray;
-    buf->kind = kind;
+
+    size_t itemsize = leanpy_dtype_itemsize(dtype);
+    buf->owner = NULL;
+    buf->data = data;
+    buf->byte_offset = byte_offset;
+    buf->device = device;
+    buf->dtype = dtype;
+    buf->ndim = ndim;
+    buf->shape = NULL;
+    buf->strides = NULL;
+    buf->py_shape = NULL;
+    buf->py_strides = NULL;
+    buf->byte_len = byte_len;
     buf->exports = 0;
+
+    if (ndim > 0) {
+        buf->shape = (int64_t *)malloc((size_t)ndim * sizeof(int64_t));
+        buf->py_shape = (Py_ssize_t *)malloc((size_t)ndim * sizeof(Py_ssize_t));
+        buf->py_strides = (Py_ssize_t *)malloc((size_t)ndim * sizeof(Py_ssize_t));
+        if (!buf->shape || !buf->py_shape || !buf->py_strides) {
+            Py_DECREF(buf);
+            if (owner != NULL) lean_dec(owner);
+            leanpy_gil_release(g);
+            return leanpy_mk_io_err_cstr("Out of memory allocating tensor shape");
+        }
+        for (int32_t i = 0; i < ndim; i++) {
+            buf->shape[i] = shape_in[i];
+            buf->py_shape[i] = (Py_ssize_t)shape_in[i];
+        }
+        if (strides_in != NULL) {
+            buf->strides = (int64_t *)malloc((size_t)ndim * sizeof(int64_t));
+            if (!buf->strides) {
+                Py_DECREF(buf);
+                if (owner != NULL) lean_dec(owner);
+                leanpy_gil_release(g);
+                return leanpy_mk_io_err_cstr("Out of memory allocating tensor strides");
+            }
+            for (int32_t i = 0; i < ndim; i++) {
+                buf->strides[i] = strides_in[i];
+                buf->py_strides[i] = (Py_ssize_t)(strides_in[i] * (int64_t)itemsize);
+            }
+        } else {
+            /* Compute C-contiguous byte strides for PEP 3118; leave DLPack strides NULL (compact). */
+            Py_ssize_t stride_bytes = (Py_ssize_t)itemsize;
+            for (int32_t i = ndim - 1; i >= 0; i--) {
+                buf->py_strides[i] = stride_bytes;
+                stride_bytes *= buf->py_shape[i];
+            }
+        }
+    }
+
+    if (owner != NULL) {
+        leanpy_ensure_mt(owner);
+    }
+    buf->owner = owner;
     lean_obj_res r = lean_io_result_mk_ok(leanpy_wrap_owned((PyObject *)buf));
     leanpy_gil_release(g);
     return r;
 }
 
 LEAN_EXPORT lean_obj_res leanpy_byte_array_buffer(lean_obj_arg ba) {
-    return leanpy_sarray_buffer_new(ba, 0);
+    int64_t len = (int64_t)lean_sarray_size(ba);
+    DLDevice dev = { kDLCPU, 0 };
+    DLDataType dt = { kDLUInt, 8, 1 };
+    return leanpy_buffer_alloc_core(ba, (void *)lean_sarray_cptr(ba), 0, dev, dt, 1, &len, NULL, (Py_ssize_t)len);
 }
 
 LEAN_EXPORT lean_obj_res leanpy_float_array_buffer(lean_obj_arg fa) {
-    return leanpy_sarray_buffer_new(fa, 1);
+    int64_t len = (int64_t)lean_sarray_size(fa);
+    DLDevice dev = { kDLCPU, 0 };
+    DLDataType dt = { kDLFloat, 64, 1 };
+    return leanpy_buffer_alloc_core(
+        fa, (void *)lean_sarray_cptr(fa), 0, dev, dt, 1, &len, NULL, (Py_ssize_t)(len * (int64_t)sizeof(double))
+    );
+}
+
+static int leanpy_read_i64_array(b_lean_obj_arg arr, int64_t **out_ptr, int32_t *out_len) {
+    size_t n = lean_array_size(arr);
+    *out_len = (int32_t)n;
+    if (n == 0) {
+        *out_ptr = NULL;
+        return 0;
+    }
+    int64_t *buf = (int64_t *)malloc(n * sizeof(int64_t));
+    if (buf == NULL) return -1;
+    for (size_t i = 0; i < n; i++) {
+        buf[i] = (int64_t)lean_unbox_uint64(lean_array_get_core(arr, i));
+    }
+    *out_ptr = buf;
+    return 0;
+}
+
+LEAN_EXPORT lean_obj_res leanpy_float_array_tensor(lean_obj_arg fa, b_lean_obj_arg shape_arr) {
+    int64_t *shape = NULL;
+    int32_t ndim = 0;
+    if (leanpy_read_i64_array(shape_arr, &shape, &ndim) != 0) {
+        lean_dec(fa);
+        return leanpy_mk_io_err_cstr("Out of memory reading shape");
+    }
+    uint64_t numel = 1;
+    for (int32_t i = 0; i < ndim; i++) {
+        if (shape[i] < 0) {
+            free(shape);
+            lean_dec(fa);
+            return leanpy_mk_io_err_cstr("ValueError: negative dimension in tensor shape");
+        }
+        numel *= (uint64_t)shape[i];
+    }
+    if (numel != (uint64_t)lean_sarray_size(fa)) {
+        free(shape);
+        lean_dec(fa);
+        return leanpy_mk_io_err_cstr("ValueError: shape element count does not match FloatArray size");
+    }
+    DLDevice dev = { kDLCPU, 0 };
+    DLDataType dt = { kDLFloat, 64, 1 };
+    lean_obj_res r = leanpy_buffer_alloc_core(
+        fa, (void *)lean_sarray_cptr(fa), 0, dev, dt, ndim, shape, NULL,
+        (Py_ssize_t)(numel * sizeof(double))
+    );
+    free(shape);
+    return r;
+}
+
+LEAN_EXPORT lean_obj_res leanpy_byte_array_tensor(
+    lean_obj_arg ba,
+    b_lean_obj_arg shape_arr,
+    uint8_t dtype_code,
+    uint8_t dtype_bits,
+    uint16_t dtype_lanes
+) {
+    int64_t *shape = NULL;
+    int32_t ndim = 0;
+    if (leanpy_read_i64_array(shape_arr, &shape, &ndim) != 0) {
+        lean_dec(ba);
+        return leanpy_mk_io_err_cstr("Out of memory reading shape");
+    }
+    DLDataType dt = { dtype_code, dtype_bits, dtype_lanes };
+    size_t itemsize = leanpy_dtype_itemsize(dt);
+    uint64_t numel = 1;
+    for (int32_t i = 0; i < ndim; i++) {
+        if (shape[i] < 0) {
+            free(shape);
+            lean_dec(ba);
+            return leanpy_mk_io_err_cstr("ValueError: negative dimension in tensor shape");
+        }
+        numel *= (uint64_t)shape[i];
+    }
+    uint64_t needed_bytes = numel * (uint64_t)itemsize;
+    if (needed_bytes != (uint64_t)lean_sarray_size(ba)) {
+        free(shape);
+        lean_dec(ba);
+        return leanpy_mk_io_err_cstr("ValueError: shape * itemsize does not match ByteArray byte length");
+    }
+    DLDevice dev = { kDLCPU, 0 };
+    lean_obj_res r = leanpy_buffer_alloc_core(
+        ba, (void *)lean_sarray_cptr(ba), 0, dev, dt, ndim, shape, NULL, (Py_ssize_t)needed_bytes
+    );
+    free(shape);
+    return r;
+}
+
+LEAN_EXPORT lean_obj_res leanpy_dlpack_export_raw(
+    lean_obj_arg owner,
+    uint64_t data_ptr,
+    uint64_t byte_offset,
+    uint32_t device_type,
+    uint32_t device_id,
+    uint8_t dtype_code,
+    uint8_t dtype_bits,
+    uint16_t dtype_lanes,
+    b_lean_obj_arg shape_arr,
+    b_lean_obj_arg strides_opt
+) {
+    int64_t *shape = NULL;
+    int32_t ndim = 0;
+    if (leanpy_read_i64_array(shape_arr, &shape, &ndim) != 0) {
+        lean_dec(owner);
+        return leanpy_mk_io_err_cstr("Out of memory reading shape");
+    }
+    int64_t *strides = NULL;
+    if (!lean_is_scalar(strides_opt)) {
+        int32_t sdim = 0;
+        if (leanpy_read_i64_array(lean_ctor_get(strides_opt, 0), &strides, &sdim) != 0) {
+            free(shape);
+            lean_dec(owner);
+            return leanpy_mk_io_err_cstr("Out of memory reading strides");
+        }
+        if (sdim != ndim) {
+            free(shape);
+            free(strides);
+            lean_dec(owner);
+            return leanpy_mk_io_err_cstr("ValueError: strides length must match shape length");
+        }
+    }
+    DLDevice dev = { (int32_t)device_type, (int32_t)device_id };
+    DLDataType dt = { dtype_code, dtype_bits, dtype_lanes };
+    size_t itemsize = leanpy_dtype_itemsize(dt);
+    uint64_t numel = 1;
+    for (int32_t i = 0; i < ndim; i++) {
+        if (shape[i] < 0) {
+            free(shape);
+            free(strides);
+            lean_dec(owner);
+            return leanpy_mk_io_err_cstr("ValueError: negative dimension in tensor shape");
+        }
+        numel *= (uint64_t)shape[i];
+    }
+    lean_obj_res r = leanpy_buffer_alloc_core(
+        owner, (void *)(uintptr_t)data_ptr, byte_offset, dev, dt, ndim, shape, strides,
+        (Py_ssize_t)(numel * itemsize)
+    );
+    free(shape);
+    free(strides);
+    return r;
 }
 
 LEAN_EXPORT lean_obj_res leanpy_get_buffer(b_lean_obj_arg obj) {
@@ -1757,6 +2156,377 @@ LEAN_EXPORT lean_obj_res leanpy_pybuf_release(b_lean_obj_arg buf_ext) {
         PyBuffer_Release(&box->view);
         leanpy_gil_release(g);
         box->active = 0;
+    }
+    return lean_io_result_mk_ok(lean_box(0));
+}
+
+/* ==========================================================================
+ * Zero-Copy DLPack Import (Python __dlpack__ / PyCapsule -> Lean DLTensor)
+ * ========================================================================== */
+
+LEAN_EXPORT lean_obj_res leanpy_from_dlpack(b_lean_obj_arg obj) {
+    LeanPyGIL g = leanpy_gil_acquire();
+    PyObject *p = leanpy_unwrap_borrowed(obj);
+    PyObject *cap = NULL;
+    int owned_cap = 0;
+
+    if (PyCapsule_IsValid(p, "dltensor")) {
+        cap = p;
+    } else {
+        cap = PyObject_CallMethod(p, "__dlpack__", NULL);
+        if (cap == NULL) {
+            lean_obj_res r = leanpy_pyerr_to_io_error();
+            leanpy_gil_release(g);
+            return r;
+        }
+        owned_cap = 1;
+        if (!PyCapsule_IsValid(cap, "dltensor")) {
+            Py_DECREF(cap);
+            PyErr_SetString(PyExc_TypeError, "__dlpack__() did not return a valid 'dltensor' PyCapsule");
+            lean_obj_res r = leanpy_pyerr_to_io_error();
+            leanpy_gil_release(g);
+            return r;
+        }
+    }
+
+    DLManagedTensor *mt = (DLManagedTensor *)PyCapsule_GetPointer(cap, "dltensor");
+    if (mt == NULL) {
+        if (owned_cap) Py_DECREF(cap);
+        lean_obj_res r = leanpy_pyerr_to_io_error();
+        leanpy_gil_release(g);
+        return r;
+    }
+
+    LeanDLTensorBox *box = (LeanDLTensorBox *)calloc(1, sizeof(LeanDLTensorBox));
+    if (box == NULL) {
+        if (owned_cap) Py_DECREF(cap);
+        leanpy_gil_release(g);
+        return leanpy_mk_io_err_cstr("Out of memory allocating DLTensor handle");
+    }
+
+    /* Per DLPack spec: rename capsule to "used_dltensor" to transfer ownership. */
+    if (PyCapsule_SetName(cap, "used_dltensor") != 0) {
+        free(box);
+        if (owned_cap) Py_DECREF(cap);
+        lean_obj_res r = leanpy_pyerr_to_io_error();
+        leanpy_gil_release(g);
+        return r;
+    }
+    if (owned_cap) {
+        Py_DECREF(cap);
+    }
+
+    box->managed = mt;
+    box->active = 1;
+    lean_obj_res ext = lean_alloc_external(g_dlpack_class, box);
+    leanpy_gil_release(g);
+    return lean_io_result_mk_ok(ext);
+}
+
+static inline DLTensor *leanpy_dltensor_get(b_lean_obj_arg ext) {
+    LeanDLTensorBox *box = (LeanDLTensorBox *)lean_get_external_data(ext);
+    if (!box || !box->active || !box->managed) return NULL;
+    return &box->managed->dl_tensor;
+}
+
+static int leanpy_dltensor_is_c_contiguous(const DLTensor *t) {
+    if (t->strides == NULL || t->ndim <= 0) return 1;
+    int64_t expected = 1;
+    for (int32_t i = t->ndim - 1; i >= 0; i--) {
+        if (t->shape[i] == 0) return 1;
+        if (t->shape[i] > 1 && t->strides[i] != expected) return 0;
+        expected *= t->shape[i];
+    }
+    return 1;
+}
+
+static uint64_t leanpy_dltensor_numel(const DLTensor *t) {
+    uint64_t n = 1;
+    for (int32_t i = 0; i < t->ndim; i++) {
+        if (t->shape[i] <= 0) return 0;
+        n *= (uint64_t)t->shape[i];
+    }
+    return n;
+}
+
+LEAN_EXPORT lean_obj_res leanpy_dltensor_ndim(b_lean_obj_arg ext) {
+    DLTensor *t = leanpy_dltensor_get(ext);
+    if (!t) return leanpy_mk_io_err_cstr("BufferError: DLTensor already released");
+    return lean_io_result_mk_ok(lean_usize_to_nat(t->ndim > 0 ? (size_t)t->ndim : 0));
+}
+
+LEAN_EXPORT lean_obj_res leanpy_dltensor_shape(b_lean_obj_arg ext) {
+    DLTensor *t = leanpy_dltensor_get(ext);
+    if (!t) return leanpy_mk_io_err_cstr("BufferError: DLTensor already released");
+    size_t n = t->ndim > 0 ? (size_t)t->ndim : 0;
+    lean_object *arr = lean_alloc_array(n, n);
+    lean_object **data = lean_array_cptr(arr);
+    for (size_t i = 0; i < n; i++) {
+        data[i] = lean_box_uint64((uint64_t)t->shape[i]);
+    }
+    return lean_io_result_mk_ok(arr);
+}
+
+LEAN_EXPORT lean_obj_res leanpy_dltensor_strides(b_lean_obj_arg ext) {
+    DLTensor *t = leanpy_dltensor_get(ext);
+    if (!t) return leanpy_mk_io_err_cstr("BufferError: DLTensor already released");
+    size_t n = t->ndim > 0 ? (size_t)t->ndim : 0;
+    lean_object *arr = lean_alloc_array(n, n);
+    lean_object **data = lean_array_cptr(arr);
+    if (t->strides != NULL) {
+        for (size_t i = 0; i < n; i++) {
+            data[i] = lean_box_uint64((uint64_t)t->strides[i]);
+        }
+    } else if (n > 0) {
+        int64_t s = 1;
+        for (size_t i = n; i > 0; i--) {
+            data[i - 1] = lean_box_uint64((uint64_t)s);
+            s *= t->shape[i - 1];
+        }
+    }
+    return lean_io_result_mk_ok(arr);
+}
+
+LEAN_EXPORT lean_obj_res leanpy_dltensor_device_type(b_lean_obj_arg ext) {
+    DLTensor *t = leanpy_dltensor_get(ext);
+    if (!t) return leanpy_mk_io_err_cstr("BufferError: DLTensor already released");
+    return lean_io_result_mk_ok(lean_box_uint32((uint32_t)t->device.device_type));
+}
+
+LEAN_EXPORT lean_obj_res leanpy_dltensor_device_id(b_lean_obj_arg ext) {
+    DLTensor *t = leanpy_dltensor_get(ext);
+    if (!t) return leanpy_mk_io_err_cstr("BufferError: DLTensor already released");
+    return lean_io_result_mk_ok(lean_box_uint32((uint32_t)t->device.device_id));
+}
+
+LEAN_EXPORT lean_obj_res leanpy_dltensor_dtype_code(b_lean_obj_arg ext) {
+    DLTensor *t = leanpy_dltensor_get(ext);
+    if (!t) return leanpy_mk_io_err_cstr("BufferError: DLTensor already released");
+    return lean_io_result_mk_ok(lean_box(t->dtype.code));
+}
+
+LEAN_EXPORT lean_obj_res leanpy_dltensor_dtype_bits(b_lean_obj_arg ext) {
+    DLTensor *t = leanpy_dltensor_get(ext);
+    if (!t) return leanpy_mk_io_err_cstr("BufferError: DLTensor already released");
+    return lean_io_result_mk_ok(lean_box(t->dtype.bits));
+}
+
+LEAN_EXPORT lean_obj_res leanpy_dltensor_dtype_lanes(b_lean_obj_arg ext) {
+    DLTensor *t = leanpy_dltensor_get(ext);
+    if (!t) return leanpy_mk_io_err_cstr("BufferError: DLTensor already released");
+    return lean_io_result_mk_ok(lean_box(t->dtype.lanes));
+}
+
+LEAN_EXPORT lean_obj_res leanpy_dltensor_byte_offset(b_lean_obj_arg ext) {
+    DLTensor *t = leanpy_dltensor_get(ext);
+    if (!t) return leanpy_mk_io_err_cstr("BufferError: DLTensor already released");
+    return lean_io_result_mk_ok(lean_box_uint64(t->byte_offset));
+}
+
+LEAN_EXPORT lean_obj_res leanpy_dltensor_data_ptr(b_lean_obj_arg ext) {
+    DLTensor *t = leanpy_dltensor_get(ext);
+    if (!t) return leanpy_mk_io_err_cstr("BufferError: DLTensor already released");
+    uintptr_t effective = (uintptr_t)t->data + (uintptr_t)t->byte_offset;
+    return lean_io_result_mk_ok(lean_box_uint64((uint64_t)effective));
+}
+
+LEAN_EXPORT lean_obj_res leanpy_dltensor_byte_len(b_lean_obj_arg ext) {
+    DLTensor *t = leanpy_dltensor_get(ext);
+    if (!t) return leanpy_mk_io_err_cstr("BufferError: DLTensor already released");
+    uint64_t bytes = leanpy_dltensor_numel(t) * (uint64_t)leanpy_dtype_itemsize(t->dtype);
+    return lean_io_result_mk_ok(lean_usize_to_nat((size_t)bytes));
+}
+
+LEAN_EXPORT lean_obj_res leanpy_dltensor_is_contiguous(b_lean_obj_arg ext) {
+    DLTensor *t = leanpy_dltensor_get(ext);
+    if (!t) return leanpy_mk_io_err_cstr("BufferError: DLTensor already released");
+    return lean_io_result_mk_ok(lean_box(leanpy_dltensor_is_c_contiguous(t) ? 1 : 0));
+}
+
+/* Compute pointer to element at N-D index array `indices` (in elements, respecting strides & byte_offset). */
+static const uint8_t *leanpy_dltensor_elem_ptr(const DLTensor *t, b_lean_obj_arg indices, const char **err_out) {
+    if (t->device.device_type != kDLCPU) {
+        *err_out = "ValueError: cannot read elements directly on CPU from non-CPU DLTensor";
+        return NULL;
+    }
+    size_t n = lean_array_size(indices);
+    if ((int32_t)n != t->ndim) {
+        *err_out = "IndexError: index rank does not match DLTensor ndim";
+        return NULL;
+    }
+    int64_t elem_off = 0;
+    if (t->strides != NULL) {
+        for (size_t i = 0; i < n; i++) {
+            int64_t idx = (int64_t)lean_unbox_uint64(lean_array_get_core(indices, i));
+            if (idx < 0 || idx >= t->shape[i]) {
+                *err_out = "IndexError: DLTensor index out of bounds";
+                return NULL;
+            }
+            elem_off += idx * t->strides[i];
+        }
+    } else {
+        for (size_t i = 0; i < n; i++) {
+            int64_t idx = (int64_t)lean_unbox_uint64(lean_array_get_core(indices, i));
+            if (idx < 0 || idx >= t->shape[i]) {
+                *err_out = "IndexError: DLTensor index out of bounds";
+                return NULL;
+            }
+            elem_off = elem_off * t->shape[i] + idx;
+        }
+    }
+    size_t itemsize = leanpy_dtype_itemsize(t->dtype);
+    return ((const uint8_t *)t->data) + t->byte_offset + (size_t)(elem_off * (int64_t)itemsize);
+}
+
+LEAN_EXPORT lean_obj_res leanpy_dltensor_get_f64(b_lean_obj_arg ext, b_lean_obj_arg indices) {
+    DLTensor *t = leanpy_dltensor_get(ext);
+    if (!t) return leanpy_mk_io_err_cstr("BufferError: DLTensor already released");
+    if (t->dtype.code != kDLFloat || t->dtype.bits != 64 || t->dtype.lanes != 1) {
+        return leanpy_mk_io_err_cstr("TypeError: DLTensor dtype is not float64");
+    }
+    const char *err = NULL;
+    const uint8_t *ptr = leanpy_dltensor_elem_ptr(t, indices, &err);
+    if (!ptr) return leanpy_mk_io_err_cstr(err);
+    double v;
+    memcpy(&v, ptr, sizeof(double));
+    return lean_io_result_mk_ok(lean_box_float(v));
+}
+
+LEAN_EXPORT lean_obj_res leanpy_dltensor_get_f32(b_lean_obj_arg ext, b_lean_obj_arg indices) {
+    DLTensor *t = leanpy_dltensor_get(ext);
+    if (!t) return leanpy_mk_io_err_cstr("BufferError: DLTensor already released");
+    if (t->dtype.code != kDLFloat || t->dtype.bits != 32 || t->dtype.lanes != 1) {
+        return leanpy_mk_io_err_cstr("TypeError: DLTensor dtype is not float32");
+    }
+    const char *err = NULL;
+    const uint8_t *ptr = leanpy_dltensor_elem_ptr(t, indices, &err);
+    if (!ptr) return leanpy_mk_io_err_cstr(err);
+    float v;
+    memcpy(&v, ptr, sizeof(float));
+    return lean_io_result_mk_ok(lean_box_float((double)v));
+}
+
+LEAN_EXPORT lean_obj_res leanpy_dltensor_get_i64(b_lean_obj_arg ext, b_lean_obj_arg indices) {
+    DLTensor *t = leanpy_dltensor_get(ext);
+    if (!t) return leanpy_mk_io_err_cstr("BufferError: DLTensor already released");
+    if (t->dtype.code != kDLInt || t->dtype.bits != 64 || t->dtype.lanes != 1) {
+        return leanpy_mk_io_err_cstr("TypeError: DLTensor dtype is not int64");
+    }
+    const char *err = NULL;
+    const uint8_t *ptr = leanpy_dltensor_elem_ptr(t, indices, &err);
+    if (!ptr) return leanpy_mk_io_err_cstr(err);
+    int64_t v;
+    memcpy(&v, ptr, sizeof(int64_t));
+    return lean_io_result_mk_ok(lean_box_uint64((uint64_t)v));
+}
+
+LEAN_EXPORT lean_obj_res leanpy_dltensor_get_u8(b_lean_obj_arg ext, b_lean_obj_arg indices) {
+    DLTensor *t = leanpy_dltensor_get(ext);
+    if (!t) return leanpy_mk_io_err_cstr("BufferError: DLTensor already released");
+    if (t->dtype.code != kDLUInt || t->dtype.bits != 8 || t->dtype.lanes != 1) {
+        return leanpy_mk_io_err_cstr("TypeError: DLTensor dtype is not uint8");
+    }
+    const char *err = NULL;
+    const uint8_t *ptr = leanpy_dltensor_elem_ptr(t, indices, &err);
+    if (!ptr) return leanpy_mk_io_err_cstr(err);
+    return lean_io_result_mk_ok(lean_box(*ptr));
+}
+
+/* Copy elements from any CPU (contiguous or strided) DLTensor into a flat output buffer. */
+static void leanpy_dltensor_copy_strided(
+    const DLTensor *t,
+    size_t itemsize,
+    int32_t dim,
+    const uint8_t *src,
+    uint8_t **dst_io
+) {
+    if (dim == t->ndim) {
+        memcpy(*dst_io, src, itemsize);
+        *dst_io += itemsize;
+        return;
+    }
+    int64_t stride_bytes = t->strides[dim] * (int64_t)itemsize;
+    for (int64_t i = 0; i < t->shape[dim]; i++) {
+        leanpy_dltensor_copy_strided(t, itemsize, dim + 1, src + i * stride_bytes, dst_io);
+    }
+}
+
+LEAN_EXPORT lean_obj_res leanpy_dltensor_to_float_array(b_lean_obj_arg ext) {
+    DLTensor *t = leanpy_dltensor_get(ext);
+    if (!t) return leanpy_mk_io_err_cstr("BufferError: DLTensor already released");
+    if (t->device.device_type != kDLCPU) {
+        return leanpy_mk_io_err_cstr("ValueError: cannot copy non-CPU DLTensor into FloatArray");
+    }
+    if (t->dtype.code != kDLFloat || t->dtype.bits != 64 || t->dtype.lanes != 1) {
+        return leanpy_mk_io_err_cstr("TypeError: DLTensor dtype is not float64");
+    }
+    uint64_t numel = leanpy_dltensor_numel(t);
+    lean_object *fa = lean_alloc_sarray(sizeof(double), (size_t)numel, (size_t)numel);
+    if (numel > 0) {
+        const uint8_t *base = ((const uint8_t *)t->data) + t->byte_offset;
+        if (leanpy_dltensor_is_c_contiguous(t)) {
+            memcpy(lean_sarray_cptr(fa), base, (size_t)(numel * sizeof(double)));
+        } else {
+            uint8_t *dst = lean_sarray_cptr(fa);
+            leanpy_dltensor_copy_strided(t, sizeof(double), 0, base, &dst);
+        }
+    }
+    return lean_io_result_mk_ok(fa);
+}
+
+LEAN_EXPORT lean_obj_res leanpy_dltensor_to_byte_array(b_lean_obj_arg ext) {
+    DLTensor *t = leanpy_dltensor_get(ext);
+    if (!t) return leanpy_mk_io_err_cstr("BufferError: DLTensor already released");
+    if (t->device.device_type != kDLCPU) {
+        return leanpy_mk_io_err_cstr("ValueError: cannot copy non-CPU DLTensor into ByteArray");
+    }
+    size_t itemsize = leanpy_dtype_itemsize(t->dtype);
+    uint64_t numel = leanpy_dltensor_numel(t);
+    uint64_t nbytes = numel * (uint64_t)itemsize;
+    lean_object *ba = lean_alloc_sarray(1, (size_t)nbytes, (size_t)nbytes);
+    if (nbytes > 0) {
+        const uint8_t *base = ((const uint8_t *)t->data) + t->byte_offset;
+        if (leanpy_dltensor_is_c_contiguous(t)) {
+            memcpy(lean_sarray_cptr(ba), base, (size_t)nbytes);
+        } else {
+            uint8_t *dst = lean_sarray_cptr(ba);
+            leanpy_dltensor_copy_strided(t, itemsize, 0, base, &dst);
+        }
+    }
+    return lean_io_result_mk_ok(ba);
+}
+
+/* Zero-copy re-export of a Lean DLTensor back to Python as a LeanPyBuffer
+   (keeps the DLTensor external alive as owner until Python/DLPack consumers finish). */
+LEAN_EXPORT lean_obj_res leanpy_dltensor_to_py(lean_obj_arg ext) {
+    DLTensor *t = leanpy_dltensor_get(ext);
+    if (!t) {
+        lean_dec(ext);
+        return leanpy_mk_io_err_cstr("BufferError: DLTensor already released");
+    }
+    size_t itemsize = leanpy_dtype_itemsize(t->dtype);
+    uint64_t nbytes = leanpy_dltensor_numel(t) * (uint64_t)itemsize;
+    return leanpy_buffer_alloc_core(
+        ext, t->data, t->byte_offset, t->device, t->dtype,
+        t->ndim, t->shape, t->strides, (Py_ssize_t)nbytes
+    );
+}
+
+LEAN_EXPORT lean_obj_res leanpy_dltensor_release(b_lean_obj_arg ext) {
+    LeanDLTensorBox *box = (LeanDLTensorBox *)lean_get_external_data(ext);
+    if (box && box->active && box->managed != NULL) {
+        DLManagedTensor *mt = box->managed;
+        box->managed = NULL;
+        box->active = 0;
+        if (mt->deleter != NULL) {
+            if (!atomic_load(&g_py_finalizing) && Py_IsInitialized()) {
+                LeanPyGIL g = leanpy_gil_acquire();
+                mt->deleter(mt);
+                leanpy_gil_release(g);
+            } else {
+                mt->deleter(mt);
+            }
+        }
     }
     return lean_io_result_mk_ok(lean_box(0));
 }

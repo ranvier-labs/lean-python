@@ -334,6 +334,69 @@ plt = Plt()
   assertEq "plot count" (← (← fig.axes[0].plots).len) 1
   assertTrue "real PyObject.refCount still works" ((← fig.refCount) >= 1)
 
+def testDLPack : IO Unit := do
+  IO.println "  [7] Zero-copy DLPack (N-D tensors, strides, Metal device, roundtrip)..."
+  -- 1. 2x3 FloatArray N-D tensor (PEP 3118 2D memoryview + DLPack export & import)
+  let fa : FloatArray := ⟨#[0.0, 1.0, 2.0, 3.0, 4.0, 5.0]⟩
+  let mat ← Py.floatArrayTensor fa #[2, 3]
+  let dev ← (← mat.callMethod "__dlpack_device__").as (Int × Int)
+  assertEq "__dlpack_device__ cpu" dev (1, 0)
+
+  let g ← Py.dict
+  g.setItemVal "mat" mat
+  let _ ← Py.exec
+    "mv = memoryview(mat)\nassert mv.shape == (2, 3)\nassert mv.format == 'd'\nassert mv[1, 2] == 5.0\nmv.release()\n# Also test unconsumed capsule cleanup\ncap = mat.__dlpack__()\ndel cap\n"
+    (some g)
+
+  -- Import via __dlpack__ into Lean DLTensor
+  let t ← Py.fromDLPack mat
+  assertEq "DLTensor ndim" (← t.ndim) 2
+  assertEq "DLTensor shape" (← t.shape) #[2, 3]
+  assertEq "DLTensor strides" (← t.strides) #[3, 1]
+  assertEq "DLTensor deviceType" (← t.deviceType) DLDeviceType.cpu
+  assertEq "DLTensor deviceId" (← t.deviceId) 0
+  assertEq "DLTensor dtype" (← t.dtype) DLDataType.float64
+  assertEq "DLTensor byteLen" (← t.byteLen) 48
+  assertTrue "DLTensor isContiguous" (← t.isContiguous)
+  assertEq "DLTensor[1,2]" (← t.getFloat64 #[1, 2]) 5.0
+  assertEq "DLTensor toFloatArray" (← t.toFloatArray).data fa.data
+
+  -- Zero-copy re-export preserves exact raw data pointer!
+  let ptr1 ← t.dataPtr
+  let mat2 ← t.toPy
+  let t2 ← Py.fromDLPack mat2
+  let ptr2 ← t2.dataPtr
+  assertEq "zero-copy re-export exact pointer" ptr2 ptr1
+  assertEq "t2[1,0]" (← t2.getFloat64 #[1, 0]) 3.0
+  t2.release
+
+  -- 2. Non-CPU (Metal) external raw pointer export + import
+  let rawBase : UInt64 := 0x12345000
+  let rawOff : UInt64 := 64
+  let metalBuf ← Py.dlpackExportRaw ("metal-owner" : String) rawBase #[4, 8]
+    DLDataType.float32 (device := .metal) (deviceId := 1) (byteOffset := rawOff)
+    (strides := some #[16, 1])
+  let mdev ← (← metalBuf.callMethod "__dlpack_device__").as (Int × Int)
+  assertEq "metal __dlpack_device__" mdev (8, 1)
+
+  -- CPU PEP 3118 memoryview must reject non-CPU buffer cleanly
+  let mut caughtNonCpuBuf := false
+  try
+    let _ ← Py.getBuffer metalBuf
+  catch _ => caughtNonCpuBuf := true
+  assertTrue "CPU Py_buffer rejects Metal tensor" caughtNonCpuBuf
+
+  let mt ← Py.fromDLPack metalBuf
+  assertEq "metal deviceType" (← mt.deviceType) DLDeviceType.metal
+  assertEq "metal deviceId" (← mt.deviceId) 1
+  assertEq "metal dtype" (← mt.dtype) DLDataType.float32
+  assertEq "metal shape" (← mt.shape) #[4, 8]
+  assertEq "metal strides" (← mt.strides) #[16, 1]
+  assertEq "metal byteOffset" (← mt.byteOffset) rawOff
+  assertEq "metal dataPtr" (← mt.dataPtr) (rawBase + rawOff)
+  assertEq "metal isContiguous" (← mt.isContiguous) false
+  mt.release
+
 def main : IO Unit := Py.withPython do
   IO.println "Running LeanPy Lean-hosted test suite..."
   testPrimitives
@@ -342,5 +405,6 @@ def main : IO Unit := Py.withPython do
   testZeroCopyBuffers
   testExceptionsAndMultithreading
   testDynamicMemberAndCallable
+  testDLPack
   Py.finalize
   IO.println "ALL LEAN-HOSTED TESTS PASSED!"

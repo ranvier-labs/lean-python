@@ -84,7 +84,7 @@ print(v.norm(), v + m.Vec2(1, 2)) # 5.0 (4.000000, 6.000000)
 
 - **Both directions in one library**: call Python from Lean executables, import compiled Lean modules from Python, and pass callbacks back and forth.
 - **Automatic memory management**: Lean and Python objects are freed automatically as soon as neither side references them.
-- **Fast calls and shared arrays**: low-overhead function calls (~9 million Python-to-Lean calls/sec on Apple Silicon) and direct sharing of byte and float arrays with Python `memoryview` and NumPy without copying.
+- **Fast calls and shared arrays**: low-overhead function calls (~10M+ Python-to-Lean calls/sec on Apple Silicon) and direct sharing of byte arrays, float arrays, and N-dimensional CPU/GPU tensors with NumPy, PyTorch, JAX, and MLX without copying.
 - **Natural type conversions**: booleans, arbitrary-size integers, floats, strings, bytes, tuples, lists, dictionaries, options, custom Lean types, and functions convert automatically.
 - **Clear error handling**: Python exceptions become Lean errors, and Lean errors become Python exceptions.
 - **Works on standard Lean 4**: no custom compiler required.

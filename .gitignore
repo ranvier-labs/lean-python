@@ -1,0 +1,11 @@
+.lake/
+build/
+__pycache__/
+*.pyc
+*.pyo
+*.so
+*.dylib
+*.o
+*.a
+.pytest_cache/
+*.egg-info/

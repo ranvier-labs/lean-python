@@ -1,0 +1,182 @@
+diff --git a/src/lean/Init/Coe.lean b/src/lean/Init/Coe.lean
+index 3284774..ee5a6c7 100644
+--- a/src/lean/Init/Coe.lean
++++ b/src/lean/Init/Coe.lean
+@@ -337,3 +337,41 @@ This is used for coercing the result type under a monad.
+     [∀ a, CoeT α a β] [Monad m] (x : m α) : m β := do
+   let a ← x
+   pure (CoeT.coe a)
++
++/-! # Dynamic member lookup and dynamic callables -/
++
++/--
++Implements dynamic dot-projection lookup (`x.foo`) for types whose members are
++resolved at runtime (e.g. Python/JS/FFI objects, JSON values, RPC proxies).
++
++When normal structure field and generalized field-notation resolution fail for
++`x.foo` where `x : α`, the elaborator falls back to synthesizing an instance of
++`DynamicMemberLookup α ρ` and elaborating `x.foo` as
++`DynamicMemberLookup.dynamicMember x "foo"`.
++
++Real structure fields and declarations in `α`'s namespace always take precedence.
++-/
++class DynamicMemberLookup (α : Type u) (ρ : outParam (Type v)) where
++  /-- Resolve a dynamic member named `field` on `self`. -/
++  dynamicMember (self : α) (field : String) : ρ
++
++/--
++Converts an individual argument of type `α` into the argument representation
++`Arg` expected by a `DynamicCallable` instance.
++-/
++class ToDynamicArg (α : Type u) (Arg : Type v) where
++  /-- Convert `val` into the dynamic callable's argument type `Arg`. -/
++  toDynamicArg (val : α) : Arg
++
++/--
++Implements dynamic variadic + keyword application (`f a b (k := v)`) for types
++that are callable at runtime with heterogeneous positional and named arguments.
++
++When `f : α` is applied to arguments, is not a function type, and has no
++`CoeFun` coercion, the elaborator falls back to synthesizing
++`DynamicCallable α Arg ρ`, converting each argument via `ToDynamicArg`, and
++elaborating the application as `DynamicCallable.dynamicCall f posArgs kwArgs`.
++-/
++class DynamicCallable (α : Type u) (Arg : outParam (Type v)) (ρ : outParam (Type w)) where
++  /-- Invoke `self` with positional arguments `args` and keyword arguments `kwargs`. -/
++  dynamicCall (self : α) (args : Array Arg) (kwargs : Array (String × Arg)) : ρ
+diff --git a/src/lean/Lean/Elab/App.lean b/src/lean/Lean/Elab/App.lean
+index 8ebd84b..1a4beb8 100644
+--- a/src/lean/Lean/Elab/App.lean
++++ b/src/lean/Lean/Elab/App.lean
+@@ -369,6 +369,67 @@ def synthesizeAppInstMVars : M Unit := do
+   Term.synthesizeAppInstMVars (← get).instMVars (← get).f
+   modify ({ · with instMVars := #[] })
+ 
++private def isUnitLitArg (a : Arg) : Bool :=
++  match a with
++  | .stx s =>
++    match s with
++    | `(()) => true
++    | _ => false
++  | .expr _ => false
++
++/--
++Fallback for `DynamicCallable`: when `s.f` is not a function and `CoeFun` does not apply,
++try synthesizing `DynamicCallable fnTy Arg Ret` and marshaling the remaining positional
++and named arguments via `ToDynamicArg`.
++-/
++private def tryDynamicCall : M Bool := do
++  if (← read).explicit || (← read).ellipsis then return false
++  unless (← getEnv).contains ``DynamicCallable do return false
++  let s ← get
++  let fnTy ← instantiateMVars (← inferType s.f)
++  let .sort (.succ u) ← whnf (← inferType fnTy) | return false
++  let v ← mkFreshLevelMVar
++  let w ← mkFreshLevelMVar
++  let argTy ← mkFreshExprMVar (some (mkSort (.succ v)))
++  let retTy ← mkFreshExprMVar (some (mkSort (.succ w)))
++  let cls := mkApp3 (mkConst ``DynamicCallable [u, v, w]) fnTy argTy retTy
++  let .some callInst ← trySynthInstance cls | return false
++  let argTy ← instantiateMVars argTy
++  let retTy ← instantiateMVars retTy
++  let v ← instantiateLevelMVars v
++  let w ← instantiateLevelMVars w
++  -- Treat a single literal `()` positional argument as 0 positional args (`f ()` => `f()`).
++  let effectivePosArgs :=
++    match s.args with
++    | [a] => if isUnitLitArg a then [] else s.args
++    | _ => s.args
++  let convArg (a : Arg) : TermElabM Expr := do
++    let e ← match a with
++      | .stx stx => elabTerm stx none
++      | .expr e => pure e
++    synthesizeSyntheticMVarsUsingDefault
++    let eTy ← instantiateMVars (← inferType e)
++    let .sort (.succ uArg) ← whnf (← inferType eTy)
++      | throwError "Dynamic call argument must have a `Type` type, got{indentExpr eTy}"
++    let toArgCls := mkApp2 (mkConst ``ToDynamicArg [uArg, v]) eTy argTy
++    let toArgInst ← synthInstance toArgCls
++    return mkApp4 (mkConst ``ToDynamicArg.toDynamicArg [uArg, v]) eTy argTy toArgInst e
++  let mut posExprs : Array Expr := Array.mkEmpty effectivePosArgs.length
++  for a in effectivePosArgs do
++    posExprs := posExprs.push (← convArg a)
++  let strTy := mkConst ``String
++  let pairTy := mkApp2 (mkConst ``Prod [Level.zero, v]) strTy argTy
++  let mut kwExprs : Array Expr := Array.mkEmpty s.namedArgs.length
++  for na in s.namedArgs do
++    let valExpr ← withRef na.ref <| convArg na.val
++    let pairExpr := mkApp4 (mkConst ``Prod.mk [Level.zero, v]) strTy argTy (mkStrLit na.name.toString) valExpr
++    kwExprs := kwExprs.push pairExpr
++  let posArr ← mkArrayLit argTy posExprs.toList
++  let kwArr ← mkArrayLit pairTy kwExprs.toList
++  let callExpr := mkApp7 (mkConst ``DynamicCallable.dynamicCall [u, v, w]) fnTy argTy retTy callInst s.f posArr kwArr
++  modify fun s => { s with f := callExpr, fType := retTy, fArgs := #[], args := [], namedArgs := [] }
++  return true
++
+ /-- fType may become a forallE after we synthesize pending metavariables. -/
+ private def synthesizePendingAndNormalizeFunType : M Unit := do
+   trySynthesizeAppInstMVars
+@@ -378,6 +439,8 @@ private def synthesizePendingAndNormalizeFunType : M Unit := do
+     if let some f ← coerceToFunction? s.f then
+       let fType ← inferType f
+       modify fun s => { s with f, fType }
++    else if (← tryDynamicCall) then
++      pure ()
+     else
+       for namedArg in s.namedArgs do
+         let f := s.f.getAppFn
+@@ -1445,6 +1508,8 @@ inductive LValResolution where
+   /-- Like `const`, but with `fvar` instead of `constName`.
+   The `baseName` is the base name of the type to search for in the parameter list. -/
+   | localRec (baseName : Name) (fvar : Expr)
++  /-- Fallback dynamic member lookup resolved via `DynamicMemberLookup.dynamicMember`. -/
++  | dynamicMember (expr : Expr)
+ 
+ /--
+ `findMethod? S fName` tries the for each namespace `S'` in the resolution order for `S` to resolve the name `S'.fname`.
+@@ -1693,9 +1758,34 @@ private partial def resolveLValLoop (lval : LVal) (e eType : Expr) (hasArgs : Bo
+       | none       => throw ex
+     | ex@(Exception.internal _ _) => throw ex
+ 
++private def tryDynamicMemberLookup? (lval : LVal) (e eType : Expr) : TermElabM (Option Expr) := do
++  let LVal.fieldName _ fieldName levels _ _ := lval | return none
++  unless levels.isEmpty do return none
++  unless (← getEnv).contains ``DynamicMemberLookup do return none
++  let eType ← instantiateMVars eType
++  let .sort (.succ u) ← whnf (← inferType eType) | return none
++  let v ← mkFreshLevelMVar
++  let retTy ← mkFreshExprMVar (some (mkSort (.succ v)))
++  let cls := mkApp2 (mkConst ``DynamicMemberLookup [u, v]) eType retTy
++  match ← trySynthInstance cls with
++  | .some inst =>
++    let retTy ← instantiateMVars retTy
++    let v ← instantiateLevelMVars v
++    return some <| mkApp5 (mkConst ``DynamicMemberLookup.dynamicMember [u, v]) eType retTy inst e (mkStrLit fieldName)
++  | _ => return none
++
+ private def resolveLVal (e : Expr) (lval : LVal) (hasArgs : Bool) : TermElabM (Expr × LValResolution) := do
+   let eType ← inferType e
+-  resolveLValLoop lval e eType hasArgs
++  let (e', eType') ← consumeImplicits lval.getRef e eType hasArgs
++  try
++    resolveLValLoop lval e' eType' hasArgs
++  catch
++    | ex@(Exception.error _ _) =>
++      if let some expr ← tryDynamicMemberLookup? lval e' eType' then
++        return (e', LValResolution.dynamicMember expr)
++      else
++        throw ex
++    | ex@(Exception.internal _ _) => throw ex
+ 
+ private partial def mkBaseProjections (baseStructName : Name) (structName : Name) (e : Expr) : TermElabM Expr := do
+   let env ← getEnv
+@@ -1918,6 +2008,9 @@ private def elabAppLValsAux (namedArgs : Array NamedArg) (args : Array Arg) (exp
+         let (args, namedArgs) ← addLValArg baseName f #[] #[] fvar (explicit := false)
+         let f ← elabAppArgs fvar namedArgs args (expectedType? := none) (explicit := false) (ellipsis := false)
+         loop f lvals
++    | LValResolution.dynamicMember expr =>
++      let f ← addTermInfo lval.getRef expr
++      loop f lvals
+   loop f lvals
+ 
+ private def elabAppLVals (f : Expr) (lvals : List LVal) (namedArgs : Array NamedArg) (args : Array Arg)

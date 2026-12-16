@@ -1,0 +1,165 @@
+# Usage Guide & API Overview
+
+## Module Layout
+
+| Module | Contents |
+|---|---|
+| [LeanPy/Core.lean](../LeanPy/Core.lean) | `PyObject`, `Py.init`, `Py.finalize`, `Py.withPython`, `Py.allowThreads`, `Py.none`, primitive FFI, RC introspection |
+| [LeanPy/Protocol.lean](../LeanPy/Protocol.lean) | Full Python object protocol: attributes, calls/kwargs, indexing, arithmetic, comparisons, `ForIn`, `withContext`, `Py.import`, `Py.eval`, `Py.exec` |
+| [LeanPy/Convert.lean](../LeanPy/Convert.lean) | `ToPy` and `FromPy` typeclasses, `Py.to`, `PyObject.as`, typed attribute/item helpers |
+| [LeanPy/Callable.lean](../LeanPy/Callable.lean) | `PyCallDispatch`, `Py.fn`, `Py.fn0`, `Py.fnKw`, `Py.fnRaw`, `Py.property`, `Py.staticMethod`, `Py.classMethod` |
+| [LeanPy/Buffer.lean](../LeanPy/Buffer.lean) | `PyBuffer`, `Py.byteArrayBuffer`, `Py.floatArrayBuffer`, `Py.getBuffer`, zero-copy `FloatArray` instances |
+| [LeanPy/Class.lean](../LeanPy/Class.lean) | `PyType α`, `PyClass α`, `PyTypeCell α`, `defInit`, `defMethod`, `defMutMethod`, `defProperty`, `defPropertyRW`, dunders |
+| [LeanPy/Module.lean](../LeanPy/Module.lean) | `PyModule` builder (`defFn`, `defFn0`, `defFnKw`, `defClass`, `defClassCell`, `defSubmodule`, `setAttr`, `registerInSysModules`) |
+| [LeanPy/Syntax.lean](../LeanPy/Syntax.lean) | `declare_py_class`, `py_list![]`, `py_tuple![]`, `py_dict!{}`, `py_module` |
+| [LeanPy/Dynamic.lean](../LeanPy/Dynamic.lean) | `DynamicMemberLookup`, `DynamicCallable`, `ToDynamicArg`, `GetElem` (`open LeanPy.Dynamic`) |
+
+## Type Conversions (`ToPy` / `FromPy`)
+
+| Lean Type | Python Type | Notes |
+|---|---|---|
+| `PyObject` | any object | Zero-copy identity (`a is b`) |
+| `Unit` | `None` | Exact check on `FromPy` |
+| `Bool` | `bool` | Truthiness via `PyObject_IsTrue` |
+| `Int` | `int` | O(1) scalar fast path; exact arbitrary-precision fallback for >64-bit ints |
+| `Nat` | `int` | O(1) scalar fast path; rejects negative ints with `ValueError` |
+| `Int64`, `UInt64`, `Int32`, `UInt32`, `UInt8`, `USize` | `int` | Range-checked on `FromPy` (`OverflowError`) |
+| `Float` | `float` | `double` (`PyFloat_FromDouble` / `PyFloat_AsDouble`) |
+| `String` | `str` | Full UTF-8 |
+| `ByteArray` | `bytes` / buffer | `FromPy` accepts any contiguous buffer object |
+| `FloatArray` | `leanpy.Buffer` / buffer / sequence | `ToPy` returns a zero-copy float64 PEP 3118 buffer; `FromPy` fast-copies `"d"` buffers and falls back to float sequences |
+| `Option α` | `None` or `α` | `none` ↔ `None` |
+| `α × β` | 2-`tuple` | `FromPy` accepts any 2-element sequence |
+| `Array α`, `List α` | `list` / sequence | `FromPy` accepts any iterable |
+| `Std.HashMap κ ν` | `dict` | Roundtrips key/value pairs |
+| Any `[PyClass α]` | Custom Python class | O(1) 24-byte `LeanPyObj` box/unbox |
+
+## Calling Python from Lean
+
+### Explicit Protocol API
+
+```lean
+import LeanPy
+open LeanPy
+
+def exampleExplicit : IO Unit := Py.withPython do
+  let json ← Py.import "json"
+  let payload ← py_dict!{
+    "lang" => "Lean 4",
+    "nums" => #[1, 2, 3]
+  }
+  let text ← (← json.callMethodKw "dumps" #[payload] #[("indent", ← Py.to (2 : Int))]).as String
+  IO.println text
+
+  -- Iterate any Python iterable with `for ... in ...`
+  let pyList ← Py.to (#[10, 20, 30] : Array Int)
+  let mut sum : Int := 0
+  for item in pyList do
+    sum := sum + (← item.as Int)
+
+  -- Python `with` context manager
+  let ctx ← Py.eval "open('/dev/null', 'r')"
+  ctx.withContext fun f => do
+    let _ ← f.callMethod "read"
+```
+
+For terse dot-member and keyword-call syntax (`json.dumps payload (indent := 2)`), see [doc/dynamic-syntax.md](dynamic-syntax.md).
+
+## Exporting Lean Functions & Classes to Python
+
+### Functions
+
+`m.defFn` automatically wraps pure or `IO` Lean functions of any arity using `PyCallDispatch`:
+
+```lean
+m.defFn "add" (fun (a b : Int) => a + b) "Add two integers."
+m.defFn0 "answer" (fun () => (42 : Int)) "Zero-argument pure thunk."
+m.defFn "apply_twice" (fun (f x : PyObject) => show IO PyObject from do
+  f.call1 (← f.call1 x))
+m.defFnKw "variadic" (fun args kwargs => do
+  -- `args : Array PyObject`, `kwargs : Array (String × PyObject)`
+  Py.to (args.size + kwargs.size))
+```
+
+### Classes
+
+Register a Lean type with `declare_py_class` so it automatically gets `ToPy` and `FromPy` instances:
+
+```lean
+structure Vec2 where
+  x : Float
+  y : Float
+  deriving BEq
+
+declare_py_class Vec2 as vec2Cell
+
+py_module my_ext (m) do
+  let _ ← m.defClassCell vec2Cell "Vec2" "2D vector" fun cls => do
+    cls.defInit Vec2.mk
+    cls.defPropertyRW "x" Vec2.x (fun v x => { v with x })
+    cls.defPropertyRW "y" Vec2.y (fun v y => { v with y })
+    cls.defMethod "dot" (fun (a b : Vec2) => a.x * b.x + a.y * b.y)
+    cls.defMutMethod "translate" (fun v (dx dy : Float) => Vec2.mk (v.x + dx) (v.y + dy))
+    cls.defStaticMethod "origin" (pure (Vec2.mk 0.0 0.0) : IO Vec2)
+    cls.defRepr (fun v => s!"Vec2({v.x}, {v.y})")
+    cls.defEq
+    cls.defAdd (fun a b => ⟨a.x + b.x, a.y + b.y⟩)
+    cls.defSub (fun a b => ⟨a.x - b.x, a.y - b.y⟩)
+    cls.defNeg (fun a => ⟨-a.x, -a.y⟩)
+
+  -- Functions using `Vec2` or `Array Vec2` marshal in O(1) automatically
+  m.defFn "sum_vecs" (fun (vs : Array Vec2) =>
+    vs.foldl (fun a b => ⟨a.x + b.x, a.y + b.y⟩) ⟨0.0, 0.0⟩)
+```
+
+Python code can also subclass exported Lean classes normally (`class TaggedVec2(my_ext.Vec2): ...`).
+
+## Zero-Copy Buffers
+
+### Lean → Python
+
+```lean
+let fa : FloatArray := ⟨#[1.0, 2.0, 3.0]⟩
+let pyBuf ← Py.floatArrayBuffer fa -- or `Py.to fa`
+
+let ba : ByteArray := ⟨#[10, 20, 30]⟩
+let pyBytesBuf ← Py.byteArrayBuffer ba
+```
+
+In Python, `memoryview(pyBuf)`, `bytes(pyBytesBuf)`, and `np.asarray(pyBuf)` view Lean's backing memory directly with zero copies (read-only).
+
+### Python → Lean
+
+```lean
+let buf ← Py.getBuffer pyObj
+let len ← buf.byteLen
+let fmt ← buf.format
+let x0  ← buf.getFloat64 0      -- O(1) zero-copy indexed read
+let fa  ← buf.toFloatArray      -- single C memcpy into FloatArray
+buf.release                     -- optional deterministic release (also automatic on GC)
+```
+
+## Building Native Python Extensions
+
+1. Add a `lean_lib` target in `lakefile.lean` containing your `py_module <mod_name> (m) do ...` declaration.
+2. Run [scripts/build_ext.py](../scripts/build_ext.py):
+
+```bash
+python3 scripts/build_ext.py \
+  --lean-lib DemoExt \
+  --module leanpy_demo \
+  --out-dir build/ext
+```
+
+This builds the Lean static archives via Lake, discovers the `initialize_*` symbol automatically, generates the `PyInit_<mod_name>` C shim, and links `build/ext/<mod_name><EXT_SUFFIX>` (`-bundle -undefined dynamic_lookup` on macOS, `-shared` on Linux).
+
+## Dynamic Modules in Lean-Hosted Mode
+
+You can also expose Lean functions and classes to embedded Python code at runtime without building a `.so`:
+
+```lean
+let mod ← PyModule.create "lean_live" "Dynamic Lean module"
+mod.defFn "square" (fun (n : Int) => n * n)
+mod.registerInSysModules "lean_live"
+-- Python code executed via `Py.exec` / `Py.eval` can now `import lean_live`!
+```

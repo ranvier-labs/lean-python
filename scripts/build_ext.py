@@ -18,9 +18,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from py_config import find_include
 
 
-def run(cmd, cwd=None):
+def run(cmd, cwd=None, env=None):
     print("+", " ".join(cmd), flush=True)
-    subprocess.check_call(cmd, cwd=cwd)
+    subprocess.check_call(cmd, cwd=cwd, env=env)
 
 
 def find_init_symbol(root_dir: str, lean_lib: str) -> str:
@@ -66,7 +66,9 @@ def main():
     os.makedirs(out_dir, exist_ok=True)
 
     if not args.no_lake:
-        run(["lake", "build", f"{args.lean_lib}:static", "LeanPy:static", "libleanpy_c"], cwd=root_dir)
+        lake_env = os.environ.copy()
+        lake_env["LEANPY_PYTHON"] = sys.executable
+        run(["lake", "build", f"{args.lean_lib}:static", "LeanPy:static", "libleanpy_c"], cwd=root_dir, env=lake_env)
 
     lean_prefix = subprocess.check_output(["lean", "--print-prefix"], text=True).strip()
     lean_inc = os.path.join(lean_prefix, "include")

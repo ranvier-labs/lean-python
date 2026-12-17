@@ -4,6 +4,7 @@ import LeanPy.Convert
 import LeanPy.Callable
 import LeanPy.Class
 import LeanPy.Buffer
+import LeanPy.Enum
 
 namespace LeanPy
 
@@ -53,10 +54,30 @@ def defFnKw (m : PyModule) (name : String)
   let fn ← Py.fnKw name f doc
   m.pyObj.setAttr name fn
 
+/-- Export a Lean function with named parameters and optional default values. -/
+def defFnNamed {α : Type} (m : PyModule) (name : String) (specs : Array Py.ArgSpec) (f : α)
+    [PyCallDispatch α] (doc : String := "") : IO Unit := do
+  let fn ← Py.fnNamed name specs f doc
+  m.pyObj.setAttr name fn
+
+/-- Export an overloaded Lean function supporting multiple argument signatures. -/
+def defOverload (m : PyModule) (name : String) (arms : Array PyRawFn)
+    (doc : String := "") : IO Unit := do
+  let fn ← Py.overload name arms doc
+  m.pyObj.setAttr name fn
+
+/-- Define and attach a custom Python exception subclass on this module. -/
+def defException (m : PyModule) (name : String) (base? : Option PyObject := Option.none)
+    (doc : String := "") : IO PyObject := do
+  let modName ← m.pyObj.getAttrAs String "__name__"
+  let exc ← Py.newException s!"{modName}.{name}" base? doc
+  m.pyObj.setAttr name exc
+  return exc
+
 /-- Define and attach a new Python heap class backed by Lean type `α`. -/
 def defClass (m : PyModule) (α : Type) (name : String) (doc : String := "")
-    (configure : PyType α → IO Unit) : IO (PyType α) := do
-  let ty ← PyType.create α name doc
+    (configure : PyType α → IO Unit) (dynamicAttr : Bool := false) : IO (PyType α) := do
+  let ty ← PyType.create α name doc dynamicAttr
   configure ty
   m.pyObj.setAttr name ty.pyObj
   return ty
@@ -65,11 +86,19 @@ def defClass (m : PyModule) (α : Type) (name : String) (doc : String := "")
     class backed by Lean type `α`. Subsequent functions using `α` automatically marshal
     via O(1) pointer boxing/unboxing! -/
 def defClassCell {α : Type} (m : PyModule) (cell : PyTypeCell α) (name : String) (doc : String := "")
-    (configure : PyType α → IO Unit) : IO (PyType α) := do
-  let ty ← cell.getOrCreate name doc
+    (configure : PyType α → IO Unit) (dynamicAttr : Bool := false) : IO (PyType α) := do
+  let ty ← cell.getOrCreate name doc dynamicAttr
   configure ty
   m.pyObj.setAttr name ty.pyObj
   return ty
+
+/-- Define and register a Python `enum.Enum` or `enum.IntEnum` backed by a Lean type `α`. -/
+def defEnumCell {α : Type} (m : PyModule) (cell : PyEnumCell α) (name : String)
+    (entries : Array (String × Int × α)) (isIntEnum : Bool := false) : IO (PyEnum α) := do
+  let e ← PyEnum.create name entries isIntEnum
+  cell.set e
+  m.pyObj.setAttr name e.pyObj
+  return e
 
 /-- Create and attach a nested submodule `m.<name>`. -/
 def defSubmodule (m : PyModule) (name : String) (doc : String := "")

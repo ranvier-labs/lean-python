@@ -242,6 +242,14 @@ static void leanpy_io_error_to_pyerr(lean_obj_arg err) {
         {"RuntimeError: ", PyExc_RuntimeError},
         {"NotImplementedError: ", PyExc_NotImplementedError},
         {"OverflowError: ", PyExc_OverflowError},
+        {"LookupError: ", PyExc_LookupError},
+        {"ArithmeticError: ", PyExc_ArithmeticError},
+        {"BufferError: ", PyExc_BufferError},
+        {"MemoryError: ", PyExc_MemoryError},
+        {"FileNotFoundError: ", PyExc_FileNotFoundError},
+        {"OSError: ", PyExc_OSError},
+        {"AssertionError: ", PyExc_AssertionError},
+        {"RecursionError: ", PyExc_RecursionError},
         {NULL, NULL}
     };
 
@@ -442,7 +450,6 @@ static PyMemberDef leanpy_func_members[] = {
 };
 
 static PyType_Slot leanpy_func_slots[] = {
-    {Py_tp_doc, (void *)"Low-overhead PEP 590 vectorcall wrapper for a Lean 4 function."},
     {Py_tp_dealloc, (void *)leanpy_func_tp_dealloc},
     {Py_tp_repr, (void *)leanpy_func_tp_repr},
     {Py_tp_call, (void *)PyVectorcall_Call},
@@ -687,7 +694,10 @@ static void leanpy_buffer_tp_dealloc(PyObject *self_obj) {
 
 static Py_ssize_t leanpy_buffer_len(PyObject *self_obj) {
     LeanPyBuffer *self = (LeanPyBuffer *)self_obj;
-    if (self->ndim <= 0 || self->shape == NULL) return 0;
+    if (self->ndim <= 0 || self->shape == NULL) {
+        PyErr_SetString(PyExc_TypeError, "len() of unsized object");
+        return -1;
+    }
     return (Py_ssize_t)self->shape[0];
 }
 
@@ -870,6 +880,33 @@ LEAN_EXPORT lean_obj_res leanpy_none(void) {
     lean_obj_res r = lean_io_result_mk_ok(leanpy_wrap_borrowed(Py_None));
     leanpy_gil_release(g);
     return r;
+}
+
+LEAN_EXPORT lean_obj_res leanpy_not_implemented(void) {
+    LeanPyGIL g = leanpy_gil_acquire();
+    lean_obj_res r = lean_io_result_mk_ok(leanpy_wrap_borrowed(Py_NotImplemented));
+    leanpy_gil_release(g);
+    return r;
+}
+
+LEAN_EXPORT lean_obj_res leanpy_new_exception(b_lean_obj_arg name, b_lean_obj_arg base_opt, b_lean_obj_arg doc) {
+    LeanPyGIL g = leanpy_gil_acquire();
+    PyObject *base = PyExc_Exception;
+    if (!lean_is_scalar(base_opt)) {
+        base = leanpy_unwrap_borrowed(lean_ctor_get(base_opt, 0));
+    }
+    const char *cdoc = (lean_string_size(doc) > 1) ? lean_string_cstr(doc) : NULL;
+    PyObject *exc = PyErr_NewExceptionWithDoc(lean_string_cstr(name), cdoc, base, NULL);
+    lean_obj_res r = exc ? lean_io_result_mk_ok(leanpy_wrap_owned(exc)) : leanpy_pyerr_to_io_error();
+    leanpy_gil_release(g);
+    return r;
+}
+
+LEAN_EXPORT lean_obj_res leanpy_raise_exception(b_lean_obj_arg exc_type, b_lean_obj_arg msg) {
+    LeanPyGIL g = leanpy_gil_acquire();
+    PyErr_SetString(leanpy_unwrap_borrowed(exc_type), lean_string_cstr(msg));
+    leanpy_gil_release(g);
+    return leanpy_mk_io_err_cstr(lean_string_cstr(msg));
 }
 
 LEAN_EXPORT lean_obj_res leanpy_from_bool(uint8_t v) {
@@ -1292,7 +1329,7 @@ LEAN_EXPORT lean_obj_res leanpy_setattr(b_lean_obj_arg obj, b_lean_obj_arg name,
 
 LEAN_EXPORT lean_obj_res leanpy_delattr(b_lean_obj_arg obj, b_lean_obj_arg name) {
     LeanPyGIL g = leanpy_gil_acquire();
-    int rc = PyObject_DelAttrString(leanpy_unwrap_borrowed(obj), lean_string_cstr(name));
+    int rc = PyObject_SetAttrString(leanpy_unwrap_borrowed(obj), lean_string_cstr(name), NULL);
     lean_obj_res r = (rc == 0) ? lean_io_result_mk_ok(lean_box(0)) : leanpy_pyerr_to_io_error();
     leanpy_gil_release(g);
     return r;
@@ -1710,24 +1747,33 @@ LEAN_EXPORT lean_obj_res leanpy_lean_error_type(void) {
     return r;
 }
 
+/* Optional dynamic_attr (__dict__) layout for nanobind::dynamic_attr() classes. */
+typedef struct {
+    LeanPyObj base;
+    PyObject *dict;
+} LeanPyDynObj;
+
+static void leanpy_dyn_obj_tp_dealloc(PyObject *self_obj) {
+    LeanPyDynObj *self = (LeanPyDynObj *)self_obj;
+    Py_CLEAR(self->dict);
+    leanpy_obj_tp_dealloc(self_obj);
+}
+
+static PyMemberDef leanpy_dyn_obj_members[] = {
+    {"__dictoffset__", T_PYSSIZET, offsetof(LeanPyDynObj, dict), READONLY, NULL},
+    {NULL, 0, 0, 0, NULL}
+};
+
+static PyGetSetDef leanpy_dyn_obj_getset[] = {
+    {"__dict__", PyObject_GenericGetDict, PyObject_GenericSetDict, NULL, NULL},
+    {NULL, NULL, NULL, NULL, NULL}
+};
+
 /* Create a new CPython heap type inheriting from LeanPyObjType (nanobind-style class!). */
-LEAN_EXPORT lean_obj_res leanpy_type_new(b_lean_obj_arg name, b_lean_obj_arg doc) {
+LEAN_EXPORT lean_obj_res leanpy_type_new_ex(b_lean_obj_arg name, b_lean_obj_arg doc, uint8_t dynamic_attr) {
     LeanPyGIL g = leanpy_gil_acquire();
     const char *cname = lean_string_cstr(name);
     const char *cdoc = lean_string_cstr(doc);
-
-    /* PyType_FromSpecWithBases copies name/doc into the heap type. */
-    PyType_Slot slots[] = {
-        {Py_tp_doc, (void *)cdoc},
-        {0, NULL}
-    };
-    PyType_Spec spec = {
-        .name = cname,
-        .basicsize = sizeof(LeanPyObj),
-        .itemsize = 0,
-        .flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE,
-        .slots = slots
-    };
 
     PyObject *bases = PyTuple_Pack(1, g_lean_obj_type);
     if (bases == NULL) {
@@ -1735,11 +1781,46 @@ LEAN_EXPORT lean_obj_res leanpy_type_new(b_lean_obj_arg name, b_lean_obj_arg doc
         leanpy_gil_release(g);
         return r;
     }
-    PyObject *tp = PyType_FromSpecWithBases(&spec, bases);
+
+    PyObject *tp = NULL;
+    if (dynamic_attr) {
+        PyType_Slot slots[] = {
+            {Py_tp_doc, (void *)cdoc},
+            {Py_tp_dealloc, (void *)leanpy_dyn_obj_tp_dealloc},
+            {Py_tp_members, (void *)leanpy_dyn_obj_members},
+            {Py_tp_getset, (void *)leanpy_dyn_obj_getset},
+            {0, NULL}
+        };
+        PyType_Spec spec = {
+            .name = cname,
+            .basicsize = sizeof(LeanPyDynObj),
+            .itemsize = 0,
+            .flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE,
+            .slots = slots
+        };
+        tp = PyType_FromSpecWithBases(&spec, bases);
+    } else {
+        PyType_Slot slots[] = {
+            {Py_tp_doc, (void *)cdoc},
+            {0, NULL}
+        };
+        PyType_Spec spec = {
+            .name = cname,
+            .basicsize = sizeof(LeanPyObj),
+            .itemsize = 0,
+            .flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE,
+            .slots = slots
+        };
+        tp = PyType_FromSpecWithBases(&spec, bases);
+    }
     Py_DECREF(bases);
     lean_obj_res r = tp ? lean_io_result_mk_ok(leanpy_wrap_owned(tp)) : leanpy_pyerr_to_io_error();
     leanpy_gil_release(g);
     return r;
+}
+
+LEAN_EXPORT lean_obj_res leanpy_type_new(b_lean_obj_arg name, b_lean_obj_arg doc) {
+    return leanpy_type_new_ex(name, doc, 0);
 }
 
 /* Box any Lean object `val` into an instance of `py_type` (must inherit from LeanPyObjType).
@@ -2343,7 +2424,7 @@ LEAN_EXPORT lean_obj_res leanpy_dltensor_is_contiguous(b_lean_obj_arg ext) {
     return lean_io_result_mk_ok(lean_box(leanpy_dltensor_is_c_contiguous(t) ? 1 : 0));
 }
 
-/* Compute pointer to element at N-D index array `indices` (in elements, respecting strides & byte_offset). */
+/* Compute pointer to element at N-D index array `indices` (in elements, respecting signed strides & byte_offset). */
 static const uint8_t *leanpy_dltensor_elem_ptr(const DLTensor *t, b_lean_obj_arg indices, const char **err_out) {
     if (t->device.device_type != kDLCPU) {
         *err_out = "ValueError: cannot read elements directly on CPU from non-CPU DLTensor";
@@ -2374,8 +2455,9 @@ static const uint8_t *leanpy_dltensor_elem_ptr(const DLTensor *t, b_lean_obj_arg
             elem_off = elem_off * t->shape[i] + idx;
         }
     }
-    size_t itemsize = leanpy_dtype_itemsize(t->dtype);
-    return ((const uint8_t *)t->data) + t->byte_offset + (size_t)(elem_off * (int64_t)itemsize);
+    ptrdiff_t itemsize = (ptrdiff_t)leanpy_dtype_itemsize(t->dtype);
+    ptrdiff_t byte_delta = (ptrdiff_t)elem_off * itemsize;
+    return (((const uint8_t *)t->data) + t->byte_offset) + byte_delta;
 }
 
 LEAN_EXPORT lean_obj_res leanpy_dltensor_get_f64(b_lean_obj_arg ext, b_lean_obj_arg indices) {
@@ -2432,7 +2514,47 @@ LEAN_EXPORT lean_obj_res leanpy_dltensor_get_u8(b_lean_obj_arg ext, b_lean_obj_a
     return lean_io_result_mk_ok(lean_box(*ptr));
 }
 
-/* Copy elements from any CPU (contiguous or strided) DLTensor into a flat output buffer. */
+LEAN_EXPORT lean_obj_res leanpy_dltensor_get_i32(b_lean_obj_arg ext, b_lean_obj_arg indices) {
+    DLTensor *t = leanpy_dltensor_get(ext);
+    if (!t) return leanpy_mk_io_err_cstr("BufferError: DLTensor already released");
+    if (t->dtype.code != kDLInt || t->dtype.bits != 32 || t->dtype.lanes != 1) {
+        return leanpy_mk_io_err_cstr("TypeError: DLTensor dtype is not int32");
+    }
+    const char *err = NULL;
+    const uint8_t *ptr = leanpy_dltensor_elem_ptr(t, indices, &err);
+    if (!ptr) return leanpy_mk_io_err_cstr(err);
+    int32_t v;
+    memcpy(&v, ptr, sizeof(int32_t));
+    return lean_io_result_mk_ok(lean_box_uint32((uint32_t)v));
+}
+
+LEAN_EXPORT lean_obj_res leanpy_dltensor_get_u64(b_lean_obj_arg ext, b_lean_obj_arg indices) {
+    DLTensor *t = leanpy_dltensor_get(ext);
+    if (!t) return leanpy_mk_io_err_cstr("BufferError: DLTensor already released");
+    if (t->dtype.code != kDLUInt || t->dtype.bits != 64 || t->dtype.lanes != 1) {
+        return leanpy_mk_io_err_cstr("TypeError: DLTensor dtype is not uint64");
+    }
+    const char *err = NULL;
+    const uint8_t *ptr = leanpy_dltensor_elem_ptr(t, indices, &err);
+    if (!ptr) return leanpy_mk_io_err_cstr(err);
+    uint64_t v;
+    memcpy(&v, ptr, sizeof(uint64_t));
+    return lean_io_result_mk_ok(lean_box_uint64(v));
+}
+
+LEAN_EXPORT lean_obj_res leanpy_dltensor_get_bool(b_lean_obj_arg ext, b_lean_obj_arg indices) {
+    DLTensor *t = leanpy_dltensor_get(ext);
+    if (!t) return leanpy_mk_io_err_cstr("BufferError: DLTensor already released");
+    if (t->dtype.code != kDLBool || t->dtype.bits != 8 || t->dtype.lanes != 1) {
+        return leanpy_mk_io_err_cstr("TypeError: DLTensor dtype is not bool");
+    }
+    const char *err = NULL;
+    const uint8_t *ptr = leanpy_dltensor_elem_ptr(t, indices, &err);
+    if (!ptr) return leanpy_mk_io_err_cstr(err);
+    return lean_io_result_mk_ok(lean_box((*ptr) ? 1 : 0));
+}
+
+/* Copy elements from any CPU (contiguous or strided, including negative strides) DLTensor into a flat output buffer. */
 static void leanpy_dltensor_copy_strided(
     const DLTensor *t,
     size_t itemsize,
@@ -2445,9 +2567,9 @@ static void leanpy_dltensor_copy_strided(
         *dst_io += itemsize;
         return;
     }
-    int64_t stride_bytes = t->strides[dim] * (int64_t)itemsize;
+    ptrdiff_t stride_bytes = (ptrdiff_t)t->strides[dim] * (ptrdiff_t)itemsize;
     for (int64_t i = 0; i < t->shape[dim]; i++) {
-        leanpy_dltensor_copy_strided(t, itemsize, dim + 1, src + i * stride_bytes, dst_io);
+        leanpy_dltensor_copy_strided(t, itemsize, dim + 1, src + ((ptrdiff_t)i * stride_bytes), dst_io);
     }
 }
 

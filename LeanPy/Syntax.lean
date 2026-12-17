@@ -21,6 +21,15 @@ macro "declare_py_class" ty:ident "as" cellName:ident : command => do
       pyType := ($cellName).get $tyNameStr
   )
 
+/-- Declare a global `PyEnumCell` and `PyEnumClass` instance for a Lean enum type `E`. -/
+macro "declare_py_enum" ty:ident "as" cellName:ident : command => do
+  let tyNameStr := Lean.Syntax.mkStrLit ty.getId.toString
+  `(
+    initialize $cellName : LeanPy.PyEnumCell $ty ← LeanPy.PyEnumCell.mkNew $ty
+    instance : LeanPy.PyEnumClass $ty where
+      pyEnum := ($cellName).get $tyNameStr
+  )
+
 /-- Build a Python `list` from heterogeneous Lean values (each converted via `ToPy`). -/
 syntax "py_list![" term,* "]" : term
 macro_rules

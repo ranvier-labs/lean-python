@@ -10,6 +10,9 @@ namespace RawObj
 @[extern "leanpy_type_new"]
 opaque typeNew (name : @& String) (doc : @& String) : IO PyObject
 
+@[extern "leanpy_type_new_ex"]
+opaque typeNewEx (name : @& String) (doc : @& String) (dynamicAttr : Bool) : IO PyObject
+
 @[extern "leanpy_obj_box"]
 opaque box {α : Type} (pyType : @& PyObject) (val : α) : IO PyObject
 
@@ -53,11 +56,12 @@ def get {α : Type} (cell : PyTypeCell α) (typeName : String := "<unregistered>
   | some ty => return ty
   | none => throw <| IO.userError s!"RuntimeError: PyClass '{typeName}' has not been registered yet"
 
-def getOrCreate {α : Type} (cell : PyTypeCell α) (name : String) (doc : String := "") : IO (PyType α) := do
+def getOrCreate {α : Type} (cell : PyTypeCell α) (name : String) (doc : String := "")
+    (dynamicAttr : Bool := false) : IO (PyType α) := do
   match ← cell.ref.get with
   | some ty => return ty
   | none =>
-    let pyObj ← RawObj.typeNew name doc
+    let pyObj ← RawObj.typeNewEx name doc dynamicAttr
     let ty : PyType α := ⟨pyObj⟩
     cell.ref.set (some ty)
     return ty
@@ -108,9 +112,10 @@ instance (priority := high) {cls α β : Type} [FromPy α] [PyInitDispatch cls �
 
 namespace PyType
 
-/-- Create a new CPython heap class inheriting from `leanpy.LeanObj`. -/
-def create (α : Type) (name : String) (doc : String := "") : IO (PyType α) := do
-  let pyObj ← RawObj.typeNew name doc
+/-- Create a new CPython heap class inheriting from `leanpy.LeanObj`.
+    Set `dynamicAttr := true` (like `nb::dynamic_attr()`) to give instances a per-instance `__dict__`. -/
+def create (α : Type) (name : String) (doc : String := "") (dynamicAttr : Bool := false) : IO (PyType α) := do
+  let pyObj ← RawObj.typeNewEx name doc dynamicAttr
   return ⟨pyObj⟩
 
 /-- O(1) box a Lean value `val : α` into a 24-byte CPython instance of `ty`. -/
@@ -242,7 +247,54 @@ def defRepr {α : Type} (ty : PyType α) (f : α → String) : IO Unit :=
 def defStr {α : Type} (ty : PyType α) (f : α → String) : IO Unit :=
   ty.defMethod "__str__" f
 
-/-- Bind `__eq__`, returning `False` cleanly if `other` is not an instance of `ty`. -/
+/-- Bind `__init__(self, ...)` with named parameters and optional defaults. -/
+def defInitNamed {α fn : Type} (ty : PyType α) (specs : Array Py.ArgSpec) (ctor : fn)
+    [PyInitDispatch α fn] (doc : String := "") : IO Unit := do
+  let f ← Py.fnRaw "__init__" doc fun args kwargs? => do
+    if h : 0 < args.size then
+      let selfObj := args[0]
+      let rest := args.extract 1 args.size
+      let resolved ← Py.resolveNamedArgs "__init__" specs rest kwargs?
+      let full := #[selfObj] ++ resolved
+      let val ← PyInitDispatch.dispatchInit (cls := α) ctor full 1
+      RawObj.setRaw selfObj val
+      Py.none
+    else
+      throw <| IO.userError "TypeError: __init__() missing required 'self' argument"
+  ty.pyObj.setAttr "__init__" f
+
+/-- Build an `__init__` overload arm for `defInitOverload`. -/
+def initCase {α fn : Type} (_ty : PyType α) (ctor : fn) [PyInitDispatch α fn] : PyRawFn :=
+  fun args kwargs? => do
+    if let some kw := kwargs? then
+      if h : 0 < kw.size then
+        throw <| IO.userError s!"TypeError: __init__() got unexpected keyword argument '{kw[0].1}'"
+    if h : 0 < args.size then
+      let val ← PyInitDispatch.dispatchInit (cls := α) ctor args 1
+      RawObj.setRaw args[0] val
+      Py.none
+    else
+      throw <| IO.userError "TypeError: __init__() missing required 'self' argument"
+
+/-- Bind an overloaded `__init__` supporting multiple constructor signatures. -/
+def defInitOverload {α : Type} (ty : PyType α) (arms : Array PyRawFn) (doc : String := "") : IO Unit := do
+  let f ← Py.overload "__init__" arms doc
+  ty.pyObj.setAttr "__init__" f
+
+/-- Bind an instance method with named parameters and optional defaults. -/
+def defMethodNamed {α β : Type} (ty : PyType α) (name : String) (specs : Array Py.ArgSpec)
+    (f : α → β) [PyCallDispatch β] (doc : String := "") : IO Unit := do
+  let fn ← Py.fnRaw name doc fun args kwargs? => do
+    if h : 0 < args.size then
+      let selfVal ← ty.unbox args[0]
+      let rest := args.extract 1 args.size
+      let resolved ← Py.resolveNamedArgs name specs rest kwargs?
+      PyCallDispatch.dispatch (f selfVal) resolved 0
+    else
+      throw <| IO.userError s!"TypeError: {name}() missing required 'self' argument"
+  ty.pyObj.setAttr name fn
+
+/-- Bind `__eq__`, returning `NotImplemented` cleanly if `other` is not an instance of `ty`. -/
 def defEqFn {α : Type} (ty : PyType α) (eq : α → α → Bool) : IO Unit := do
   let fn ← Py.fnRaw "__eq__" "" fun args _ => do
     if h : args.size = 2 then
@@ -251,13 +303,63 @@ def defEqFn {α : Type} (ty : PyType α) (eq : α → α → Bool) : IO Unit := 
         let b ← ty.unbox args[1]
         Py.fromBool (eq a b)
       else
-        Py.fromBool false
+        Py.notImplemented
     else
       throw <| IO.userError "TypeError: __eq__() expected 2 arguments"
   ty.pyObj.setAttr "__eq__" fn
 
 def defEq {α : Type} [BEq α] (ty : PyType α) : IO Unit :=
   ty.defEqFn (· == ·)
+
+def defLt {α : Type} (ty : PyType α) (lt : α → α → Bool) : IO Unit := do
+  let fn ← Py.fnRaw "__lt__" "" fun args _ => do
+    if h : args.size = 2 then
+      let a ← ty.unbox args[0]
+      if ← ty.isInstance args[1] then
+        Py.fromBool (lt a (← ty.unbox args[1]))
+      else
+        Py.notImplemented
+    else
+      throw <| IO.userError "TypeError: __lt__() expected 2 arguments"
+  ty.pyObj.setAttr "__lt__" fn
+
+def defLe {α : Type} (ty : PyType α) (le : α → α → Bool) : IO Unit := do
+  let fn ← Py.fnRaw "__le__" "" fun args _ => do
+    if h : args.size = 2 then
+      let a ← ty.unbox args[0]
+      if ← ty.isInstance args[1] then
+        Py.fromBool (le a (← ty.unbox args[1]))
+      else
+        Py.notImplemented
+    else
+      throw <| IO.userError "TypeError: __le__() expected 2 arguments"
+  ty.pyObj.setAttr "__le__" fn
+
+def defBool {α : Type} (ty : PyType α) (f : α → Bool) : IO Unit :=
+  ty.defMethod "__bool__" f
+
+def defSetItem {α κ ν : Type} (ty : PyType α) (f : α → κ → ν → IO α)
+    [FromPy κ] [FromPy ν] : IO Unit := do
+  let fn ← Py.fnRaw "__setitem__" "" fun args _ => do
+    if h : args.size = 3 then
+      let selfVal ← ty.unbox args[0]
+      let k ← FromPy.fromPy args[1]
+      let v ← FromPy.fromPy args[2]
+      let newVal ← f selfVal k v
+      RawObj.setRaw args[0] newVal
+      Py.none
+    else
+      throw <| IO.userError "TypeError: __setitem__() expected 3 arguments"
+  ty.pyObj.setAttr "__setitem__" fn
+
+def defContains {α κ : Type} (ty : PyType α) (f : α → κ → Bool) [FromPy κ] : IO Unit :=
+  ty.defMethod "__contains__" f
+
+def defIter {α : Type} (ty : PyType α) (f : α → IO PyObject) : IO Unit :=
+  ty.defMethod "__iter__" f
+
+def defAbs {α β : Type} (ty : PyType α) (f : α → β) [ToPy β] : IO Unit :=
+  ty.defMethod "__abs__" f
 
 def defHash {α : Type} (ty : PyType α) (f : α → Int64) : IO Unit :=
   ty.defMethod "__hash__" f

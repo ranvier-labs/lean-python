@@ -9,9 +9,10 @@
 | [LeanPy/Convert.lean](../LeanPy/Convert.lean) | `ToPy` and `FromPy` typeclasses, `Py.to`, `PyObject.as`, typed attribute/item helpers |
 | [LeanPy/Callable.lean](../LeanPy/Callable.lean) | `PyCallDispatch`, `Py.fn`, `Py.fn0`, `Py.fnKw`, `Py.fnRaw`, `Py.property`, `Py.staticMethod`, `Py.classMethod` |
 | [LeanPy/Buffer.lean](../LeanPy/Buffer.lean) | `PyBuffer`, `Py.byteArrayBuffer`, `Py.floatArrayBuffer`, `Py.getBuffer`, zero-copy `FloatArray` instances |
-| [LeanPy/Class.lean](../LeanPy/Class.lean) | `PyType α`, `PyClass α`, `PyTypeCell α`, `defInit`, `defMethod`, `defMutMethod`, `defProperty`, `defPropertyRW`, dunders |
-| [LeanPy/Module.lean](../LeanPy/Module.lean) | `PyModule` builder (`defFn`, `defFn0`, `defFnKw`, `defClass`, `defClassCell`, `defSubmodule`, `setAttr`, `registerInSysModules`) |
-| [LeanPy/Syntax.lean](../LeanPy/Syntax.lean) | `declare_py_class`, `py_list![]`, `py_tuple![]`, `py_dict!{}`, `py_module` |
+| [LeanPy/Class.lean](../LeanPy/Class.lean) | `PyType α`, `PyClass α`, `PyTypeCell α`, `defInit`, `defInitNamed`, `defInitOverload`, `defMethod`, `defMethodNamed`, `defMutMethod`, `defProperty`, `defPropertyRW`, `dynamicAttr`, dunders |
+| [LeanPy/Enum.lean](../LeanPy/Enum.lean) | `PyEnum α`, `PyEnumCell α`, `PyEnumClass α` — Python `enum.Enum` & `enum.IntEnum` bindings |
+| [LeanPy/Module.lean](../LeanPy/Module.lean) | `PyModule` builder (`defFn`, `defFn0`, `defFnNamed`, `defFnKw`, `defOverload`, `defClass`, `defClassCell`, `defEnumCell`, `defException`, `defSubmodule`, `setAttr`, `registerInSysModules`) |
+| [LeanPy/Syntax.lean](../LeanPy/Syntax.lean) | `declare_py_class`, `declare_py_enum`, `py_list![]`, `py_tuple![]`, `py_dict!{}`, `py_module` |
 | [LeanPy/Dynamic.lean](../LeanPy/Dynamic.lean) | `DynamicMemberLookup`, `DynamicCallable`, `ToDynamicArg`, `GetElem` (`open LeanPy.Dynamic`) |
 
 ## Type Conversions (`ToPy` / `FromPy`)
@@ -67,18 +68,35 @@ For terse dot-member and keyword-call syntax (`json.dumps payload (indent := 2)`
 
 ## Exporting Lean Functions & Classes to Python
 
-### Functions
+### Functions, Named Defaults & Overloads
 
 `m.defFn` automatically wraps pure or `IO` Lean functions of any arity using `PyCallDispatch`:
 
 ```lean
 m.defFn "add" (fun (a b : Int) => a + b) "Add two integers."
 m.defFn0 "answer" (fun () => (42 : Int)) "Zero-argument pure thunk."
-m.defFn "apply_twice" (fun (f x : PyObject) => show IO PyObject from do
-  f.call1 (← f.call1 x))
+m.defFnNamed "scale" #[Py.arg "x", Py.argDefault "factor" (2 : Int)]
+  (fun (x factor : Int) => x * factor)
+m.defOverload "show_val" #[
+  Py.overloadCase (fun (x : Int) => s!"int:{x}"),
+  Py.overloadCase (fun (x : String) => s!"str:{x}")
+]
 m.defFnKw "variadic" (fun args kwargs => do
   -- `args : Array PyObject`, `kwargs : Array (String × PyObject)`
   Py.to (args.size + kwargs.size))
+```
+
+### Enums & Custom Exceptions
+
+```lean
+inductive Color where | red | green | blue deriving BEq
+declare_py_enum Color as colorCell
+
+py_module my_ext (m) do
+  let _ ← m.defEnumCell colorCell "Color"
+    #[("RED", 1, .red), ("GREEN", 2, .green), ("BLUE", 3, .blue)]
+  let myErr ← m.defException "MyError" Option.none "Custom exception."
+  m.defFn "fail" (fun (msg : String) => (Py.raiseException myErr msg : IO Unit))
 ```
 
 ### Classes
@@ -167,6 +185,17 @@ python3 scripts/build_ext.py \
 ```
 
 This builds the Lean static archives via Lake, discovers the `initialize_*` symbol automatically, generates the `PyInit_<mod_name>` C shim, and links `build/ext/<mod_name><EXT_SUFFIX>` (`-bundle -undefined dynamic_lookup` on macOS, `-shared` on Linux).
+
+## Conformance Test Suite
+
+Run all 7 nanobind-inspired conformance test modules (functions, classes, containers, NDArray/DLPack, exceptions, enums, and multithreading):
+
+```bash
+python3 scripts/build_ext.py --lean-lib NbTestExt --module nb_compat_ext --out-dir build/ext
+PYTHONPATH=build/ext python3 tests/nanobind_compat/run_all.py
+```
+
+See [tests/nanobind_compat/ATTRIBUTION.md](../tests/nanobind_compat/ATTRIBUTION.md) for attribution details.
 
 ## Dynamic Modules in Lean-Hosted Mode
 

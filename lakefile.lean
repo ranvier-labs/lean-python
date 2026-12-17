@@ -39,10 +39,9 @@ target leanpy.o pkg : System.FilePath := do
   let pyInc ← queryPyConfig pkg.dir "include"
   let weakArgs := #[
     "-I", (← getLeanIncludeDir).toString,
-    "-I", pyInc,
     "-I", (pkg.dir / "csrc").toString
   ]
-  let traceArgs := #["-fPIC", "-O2", "-Wall", "-Wextra", "-Wno-unused-parameter"]
+  let traceArgs := #["-I", pyInc, "-fPIC", "-O2", "-Wall", "-Wextra", "-Wno-unused-parameter"]
   let depJob := srcJob.zipWith (fun src _ => src) hdrJob
   buildO oFile depJob weakArgs traceArgs "cc" getLeanTrace
 
@@ -57,6 +56,10 @@ lean_lib «LeanPy» where
 lean_lib «DemoExt» where
   srcDir := "examples/NativeExt"
   roots := #[`DemoExt]
+
+lean_lib «NbTestExt» where
+  srcDir := "tests/nanobind_compat"
+  roots := #[`NbTestExt]
 
 lean_exe «lean-host-demo» where
   srcDir := "examples"

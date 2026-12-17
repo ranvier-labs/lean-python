@@ -45,6 +45,20 @@ opaque allowThreads {α : Type} (action : IO α) : IO α
 @[extern "leanpy_none"]
 opaque none : IO PyObject
 
+/-- Return Python's `NotImplemented` singleton. -/
+@[extern "leanpy_not_implemented"]
+opaque notImplemented : IO PyObject
+
+/-- Create a new Python exception subclass (`PyErr_NewExceptionWithDoc`). -/
+@[extern "leanpy_new_exception"]
+opaque newException (name : @& String) (base? : @& Option PyObject := Option.none)
+    (doc : @& String := "") : IO PyObject
+
+/-- Set a specific Python exception class and throw in Lean `IO` so Python receives
+    the exact exception subclass across the boundary. -/
+@[extern "leanpy_raise_exception"]
+opaque raiseException {α : Type} (excType : @& PyObject) (msg : @& String) : IO α
+
 /-- Return the base `leanpy.LeanObj` Python class. -/
 @[extern "leanpy_base_obj_type"]
 opaque baseObjType : IO PyObject

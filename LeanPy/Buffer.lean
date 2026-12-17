@@ -305,6 +305,18 @@ opaque getInt64 (t : @& DLTensor) (indices : @& Array Int64) : IO Int64
 @[extern "leanpy_dltensor_get_u8"]
 opaque getUInt8 (t : @& DLTensor) (indices : @& Array Int64) : IO UInt8
 
+/-- Zero-copy N-D indexed int32 read (CPU tensors; respects strides and `byte_offset`). -/
+@[extern "leanpy_dltensor_get_i32"]
+opaque getInt32 (t : @& DLTensor) (indices : @& Array Int64) : IO Int32
+
+/-- Zero-copy N-D indexed uint64 read (CPU tensors; respects strides and `byte_offset`). -/
+@[extern "leanpy_dltensor_get_u64"]
+opaque getUInt64 (t : @& DLTensor) (indices : @& Array Int64) : IO UInt64
+
+/-- Zero-copy N-D indexed bool read (CPU tensors; respects strides and `byte_offset`). -/
+@[extern "leanpy_dltensor_get_bool"]
+opaque getBool (t : @& DLTensor) (indices : @& Array Int64) : IO Bool
+
 /-- Copy a CPU float64 tensor (contiguous or strided) into a Lean `FloatArray`. -/
 @[extern "leanpy_dltensor_to_float_array"]
 opaque toFloatArray (t : @& DLTensor) : IO FloatArray
